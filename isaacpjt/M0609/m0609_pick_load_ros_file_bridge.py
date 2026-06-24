@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""ROS2 <-> Isaac Sim JSON-file bridge for M0609 commands.
+"""ROS2 <-> Isaac Sim JSON-file bridge for M0609 pick/load commands.
 
-This bridge intentionally accepts multiple command modes:
-  - coord_only / pick_load: requires start and end vectors
-  - get_joints / joint_control: does NOT require start/end
-  - gripper_only: does NOT require start/end
+Why this exists:
+  Isaac Sim's bundled Python and the system ROS Python can differ, so importing
+  rclpy directly inside Isaac Sim may fail on some PCs. This node runs with the
+  normal ROS2 Python, receives std_msgs/String JSON commands, writes them to a
+  command file that Isaac Sim polls, and republishes Isaac status from a status file.
 
-It writes the normalized JSON payload to PICK_LOAD_COMMAND_FILE so the Isaac Sim
-process can poll and execute it.
+Command topic payload example:
+  {"asset":"Box", "start":[0.30,0.40,0.15], "end":[-0.50,0.0,0.60]}
 """
 
 from __future__ import annotations
@@ -21,19 +22,6 @@ from typing import Any
 import rclpy
 from rclpy.node import Node
 from std_msgs.msg import String
-
-
-NO_START_END_MODES = {
-    "get_joints", "query_joints", "read_joints", "joint_status",
-    "joint_control", "joint", "joints", "set_joint", "set_joints",
-    "arm_joint", "arm_joints", "arm_joint_control", "joint_only",
-    "gripper_only", "set_gripper", "gripper",
-}
-
-COORD_MODES = {
-    "coord_only", "pick_load", "pick_place", "coordinate", "coordinate_only",
-    "world_pick", "world_pick_load",
-}
 
 
 class M0609PickLoadFileBridge(Node):
@@ -76,23 +64,10 @@ class M0609PickLoadFileBridge(Node):
         payload = json.loads(raw_text)
         if not isinstance(payload, dict):
             raise ValueError("command JSON must be an object")
-
+        payload.setdefault("asset", payload.get("asset_name", "Box"))
         payload.setdefault("id", str(int(time.time() * 1000)))
-        mode = str(payload.get("mode") or "coord_only").strip().lower()
-        payload["mode"] = mode
-        payload.setdefault("frame", payload.get("coord_frame", os.environ.get("COORD_INPUT_FRAME", "world")))
-
-        # Only coordinate/pick-load commands need start/end. Joint and gripper-only
-        # commands must pass through without vector validation.
-        if mode not in NO_START_END_MODES:
-            self._validate_vector(payload, ("start", "start_position", "pick", "pick_position"), "start")
-            self._validate_vector(payload, ("end", "goal", "goal_position", "place", "place_position"), "end")
-            payload.setdefault("asset", payload.get("asset_name", "Box"))
-        else:
-            # Keep asset optional for joint/gripper commands. It is irrelevant there.
-            if "asset_name" in payload and "asset" not in payload:
-                payload["asset"] = payload["asset_name"]
-
+        self._validate_vector(payload, ("start", "start_position", "pick", "pick_position"), "start")
+        self._validate_vector(payload, ("end", "goal", "goal_position", "place", "place_position"), "end")
         payload["bridge_received_time"] = time.time()
         return payload
 
@@ -102,12 +77,9 @@ class M0609PickLoadFileBridge(Node):
             tmp_path = self.command_file.with_suffix(self.command_file.suffix + ".tmp")
             tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2))
             tmp_path.replace(self.command_file)
-            self.get_logger().info(
-                f"wrote command id={payload.get('id')} mode={payload.get('mode')} "
-                f"frame={payload.get('frame')}"
-            )
+            self.get_logger().info(f"wrote command id={payload.get('id')} asset={payload.get('asset')}")
         except Exception as exc:
-            self.get_logger().error(f"invalid command: {exc}; raw={msg.data!r}")
+            self.get_logger().error(f"invalid pick/load command: {exc}; raw={msg.data!r}")
             error = String()
             error.data = json.dumps({"state": "command_error", "error": str(exc), "raw": msg.data}, ensure_ascii=False)
             self._status_pub.publish(error)
@@ -121,6 +93,7 @@ class M0609PickLoadFileBridge(Node):
             if stamp == self._last_status_stamp:
                 return
             data = self.status_file.read_text()
+            # Ensure it is valid JSON before publishing.
             json.loads(data)
             msg = String()
             msg.data = data
@@ -136,6 +109,8 @@ def main() -> None:
     try:
         rclpy.spin(node)
     except Exception as exc:
+        # Isaac runner may terminate this bridge while rclpy is spinning.
+        # Avoid printing a confusing second traceback during normal shutdown.
         if exc.__class__.__name__ != "ExternalShutdownException":
             raise
     finally:
