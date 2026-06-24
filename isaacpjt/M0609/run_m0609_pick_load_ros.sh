@@ -1,0 +1,135 @@
+#!/usr/bin/env bash
+set -eo pipefail
+
+export ROS_DISTRO=${ROS_DISTRO:-humble}
+export ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-0}
+
+# Isaac Sim path
+export ISAACSIM_PATH=${ISAACSIM_PATH:-/home/rokey/dev_ws/isaac_sim/isaacsim/_build/linux-x86_64/release}
+
+# -----------------------------------------------------------------------------
+# Scene path resolver
+# Do NOT use ${SCENE_USD:-bad_default} then try to fallback, because the first
+# non-existing default would keep SCENE_USD set. Resolve explicitly instead.
+# -----------------------------------------------------------------------------
+if [[ -n "${SCENE_USD:-}" ]]; then
+  if [[ -f "$SCENE_USD" ]]; then
+    export SCENE_USD
+  else
+    echo "[WARN] SCENE_USD was set but file does not exist: $SCENE_USD"
+    unset SCENE_USD
+  fi
+fi
+
+if [[ -z "${SCENE_USD:-}" ]]; then
+  SCENE_CANDIDATES=(
+    "$HOME/cobot3_ws/isaacpjt/M0609/Collected_m0609_camera/integration_first.usd"
+    "$HOME/cobot3_ws/isaacpjt/Collected_m0609_camera/integration_first.usd"
+    "$HOME/cobot3_ws/isaacpjt/M0609/integration_first.usd"
+    "$HOME/Downloads/integration_first.usd"
+  )
+  for candidate in "${SCENE_CANDIDATES[@]}"; do
+    if [[ -f "$candidate" ]]; then
+      export SCENE_USD="$candidate"
+      break
+    fi
+  done
+fi
+
+if [[ -z "${SCENE_USD:-}" ]]; then
+  echo "[ERROR] integration_first.usd not found. Checked:"
+  printf '  - %s\n' "${SCENE_CANDIDATES[@]}"
+  echo "Set SCENE_USD explicitly, for example:"
+  echo '  SCENE_USD="$HOME/cobot3_ws/isaacpjt/Collected_m0609_camera/integration_first.usd" ./run_m0609_pick_load_ros.sh'
+  exit 1
+fi
+
+# Robot paths for integration_first.usd
+export ROBOT_CONTAINER_PRIM_PATH=${ROBOT_CONTAINER_PRIM_PATH:-/World/warehouse_prj2/assemble_finish/m0609_camera/m0609}
+export ARTICULATION_ROOT_PRIM_PATH=${ARTICULATION_ROOT_PRIM_PATH:-/World/warehouse_prj2/assemble_finish/m0609_camera/m0609/base_link}
+export MANIPULATOR_PRIM_PATH=${MANIPULATOR_PRIM_PATH:-$ARTICULATION_ROOT_PRIM_PATH}
+export EE_LINK_NAME=${EE_LINK_NAME:-link_6}
+export GRIPPER_JOINTS=${GRIPPER_JOINTS:-finger_joint,right_inner_knuckle_joint}
+
+# Coordinate-only behavior
+export PICK_LOAD_WAIT_FOR_COMMAND=${PICK_LOAD_WAIT_FOR_COMMAND:-1}
+export PICK_LOAD_AUTO_PLAY=${PICK_LOAD_AUTO_PLAY:-1}
+# Force start/end command coordinates to be interpreted as USD stage WORLD coordinates.
+# Do not convert them to robot/base local unless COORD_INPUT_FRAME=robot_local is set explicitly.
+export COORD_INPUT_FRAME=${COORD_INPUT_FRAME:-world}
+# 0: start/end are object/grasp center points in world. 1: start/end are bottom/contact points in world.
+export COORD_INPUT_IS_BOTTOM=${COORD_INPUT_IS_BOTTOM:-0}
+export COORD_OBJECT_HEIGHT_M=${COORD_OBJECT_HEIGHT_M:-0.08}
+export COORD_DROP_RELEASE_HEIGHT_M=${COORD_DROP_RELEASE_HEIGHT_M:-0.03}
+export COORD_PICK_Z_OFFSET_M=${COORD_PICK_Z_OFFSET_M:-0.0}
+export COORD_DROP_Z_OFFSET_M=${COORD_DROP_Z_OFFSET_M:-0.0}
+export COORD_ONLY_CLOSED_JOINT=${COORD_ONLY_CLOSED_JOINT:-0.42}
+
+# Make the robot arm controller/motion-policy solve in USD WORLD coordinates.
+# The start/end command is already world; this syncs RMPFlow's robot base pose to base_link's world pose.
+export SYNC_MOTION_POLICY_BASE_TO_WORLD=${SYNC_MOTION_POLICY_BASE_TO_WORLD:-1}
+export SYNC_MOTION_POLICY_BASE_EVERY_STEP=${SYNC_MOTION_POLICY_BASE_EVERY_STEP:-1}
+export SYNC_MOTION_POLICY_DEBUG=${SYNC_MOTION_POLICY_DEBUG:-1}
+
+# Gripper/release/stability
+export GRIPPER_OPEN_JOINT_AT_10CM=${GRIPPER_OPEN_JOINT_AT_10CM:-0.0}
+export RELEASE_FORCE_OPEN_GRIPPER=${RELEASE_FORCE_OPEN_GRIPPER:-1}
+export RELEASE_OPEN_EVENT=${RELEASE_OPEN_EVENT:-7}
+export RELEASE_OPEN_HOLD_STEPS=${RELEASE_OPEN_HOLD_STEPS:-60}
+export SEPARATE_DESCENT_AND_GRIP=${SEPARATE_DESCENT_AND_GRIP:-1}
+export PICK_SETTLE_HOLD_SEC=${PICK_SETTLE_HOLD_SEC:-0.35}
+export PICK_SETTLE_MAX_WAIT_SEC=${PICK_SETTLE_MAX_WAIT_SEC:-2.0}
+export PICK_SETTLE_XY_TOL_M=${PICK_SETTLE_XY_TOL_M:-0.035}
+export PICK_SETTLE_Z_TOL_M=${PICK_SETTLE_Z_TOL_M:-0.045}
+export GRIP_SETTLE_HOLD_SEC=${GRIP_SETTLE_HOLD_SEC:-0.45}
+
+export PICK_LOAD_COMMAND_FILE=${PICK_LOAD_COMMAND_FILE:-/tmp/m0609_pick_load_command.json}
+export PICK_LOAD_STATUS_FILE=${PICK_LOAD_STATUS_FILE:-/tmp/m0609_pick_load_status.json}
+export ROS_COMMAND_TOPIC=${ROS_COMMAND_TOPIC:-/m0609/pick_load_command}
+export ROS_STATUS_TOPIC=${ROS_STATUS_TOPIC:-/m0609/pick_load_status}
+
+cd "$HOME/cobot3_ws/isaacpjt/M0609"
+
+# ROS setup: some ROS setup files reference unset optional variables, so avoid nounset.
+set +u
+if [[ -f "/opt/ros/${ROS_DISTRO}/setup.bash" ]]; then
+  source "/opt/ros/${ROS_DISTRO}/setup.bash"
+fi
+if [[ -f "$HOME/cobot3_ws/install/setup.bash" ]]; then
+  source "$HOME/cobot3_ws/install/setup.bash"
+fi
+set -u
+
+python3 - <<'PY'
+import rclpy
+print('[ROS CHECK] rclpy import OK')
+PY
+
+pkill -f m0609_pick_load_ros_file_bridge.py || true
+rm -f "$PICK_LOAD_COMMAND_FILE" "$PICK_LOAD_STATUS_FILE"
+
+python3 m0609_pick_load_ros_file_bridge.py &
+BRIDGE_PID=$!
+echo "[ROS] file bridge started. pid=${BRIDGE_PID}"
+
+cleanup() {
+  if kill -0 "$BRIDGE_PID" >/dev/null 2>&1; then
+    kill "$BRIDGE_PID" >/dev/null 2>&1 || true
+  fi
+}
+trap cleanup EXIT
+
+sleep 1
+
+echo "[ENV] SCENE_USD=${SCENE_USD}"
+echo "[ENV] ROBOT_CONTAINER_PRIM_PATH=${ROBOT_CONTAINER_PRIM_PATH}"
+echo "[ENV] ARTICULATION_ROOT_PRIM_PATH=${ARTICULATION_ROOT_PRIM_PATH}"
+echo "[ENV] MANIPULATOR_PRIM_PATH=${MANIPULATOR_PRIM_PATH}"
+echo "[ENV] COORD_INPUT_FRAME=${COORD_INPUT_FRAME}"
+echo "[ENV] COORD_INPUT_IS_BOTTOM=${COORD_INPUT_IS_BOTTOM}"
+echo "[ENV] COORD_ONLY_CLOSED_JOINT=${COORD_ONLY_CLOSED_JOINT}"
+echo "[ENV] SYNC_MOTION_POLICY_BASE_TO_WORLD=${SYNC_MOTION_POLICY_BASE_TO_WORLD}"
+echo "[ENV] SYNC_MOTION_POLICY_BASE_EVERY_STEP=${SYNC_MOTION_POLICY_BASE_EVERY_STEP}"
+echo "[ISAAC] launching coordinate-only pick/load with WORLD coordinate passthrough + world-base motion sync"
+
+"$ISAACSIM_PATH/python.sh" m0609_pick_load_modular_ros.py
