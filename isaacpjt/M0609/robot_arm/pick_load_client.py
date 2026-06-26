@@ -31,6 +31,7 @@ class PickLoadRequest:
     gripper_close_joint: float | None = None
     command_id: str | None = None
     mode: str = "coord_only"
+    metadata: dict[str, Any] | None = None
 
 
 @dataclass
@@ -65,6 +66,8 @@ def build_pick_load_payload(request: PickLoadRequest) -> dict[str, Any]:
         payload["gripper_width_m"] = float(request.gripper_width_m)
     if request.gripper_width_mm is not None:
         payload["gripper_width_mm"] = float(request.gripper_width_mm)
+    if request.metadata:
+        payload["vlm_pick"] = dict(request.metadata)
 
     return payload
 
@@ -106,6 +109,7 @@ class PickLoadClient:
         repeat: int = 3,
         period: float = 0.20,
         result_timeout_sec: float | None = 120.0,
+        discovery_timeout_sec: float = 0.0,
     ) -> str:
         payload = build_pick_load_payload(request)
         return self.send_payload(
@@ -114,6 +118,7 @@ class PickLoadClient:
             repeat=repeat,
             period=period,
             result_timeout_sec=result_timeout_sec,
+            discovery_timeout_sec=discovery_timeout_sec,
         )
 
     def send_payload(
@@ -123,6 +128,7 @@ class PickLoadClient:
         repeat: int = 3,
         period: float = 0.20,
         result_timeout_sec: float | None = 120.0,
+        discovery_timeout_sec: float = 0.0,
     ) -> str:
         payload = dict(payload)
         payload.setdefault("id", str(int(time.time() * 1000)))
@@ -134,7 +140,7 @@ class PickLoadClient:
         self._cancel_timeout_timer()
         self._cancel_repeat_timer()
 
-        subscriber_count = self.command_pub.get_subscription_count()
+        subscriber_count = self._wait_for_subscriber(discovery_timeout_sec)
         if subscriber_count <= 0:
             self.node.get_logger().warning(
                 f"no subscriber detected on {self.command_topic}; command may be lost"
@@ -164,6 +170,22 @@ class PickLoadClient:
 
         self.node.get_logger().info(f"sent M0609 pick/load command: {msg.data}")
         return self.active_command_id
+
+    def _wait_for_subscriber(self, timeout_sec: float) -> int:
+        subscriber_count = self.command_pub.get_subscription_count()
+        if subscriber_count > 0 or timeout_sec <= 0.0:
+            return subscriber_count
+
+        deadline = time.monotonic() + max(0.0, float(timeout_sec))
+        while subscriber_count <= 0 and time.monotonic() < deadline:
+            try:
+                import rclpy
+
+                rclpy.spin_once(self.node, timeout_sec=0.05)
+            except Exception:
+                time.sleep(0.05)
+            subscriber_count = self.command_pub.get_subscription_count()
+        return subscriber_count
 
     def send_arm_joints_deg(
         self,

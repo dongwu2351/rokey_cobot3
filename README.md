@@ -1,5 +1,13 @@
 # rokey_cobot3
 
+
+# 아래 링크에서 꼭 colcon build 하기
+https://rainy-cream-352.notion.site/Isaac-Sim_-3_ST-381450ef7c5980da84b4f6d70861a6cd?p=381450ef7c5980b087cfd8536c1abc7c&pm=s
+
+
+
+
+
 ## 터미널별 빠른 실행 순서
 
 아래 순서가 가장 기본적인 실행 흐름입니다. 모든 터미널은 ROS 환경을 먼저 source한 뒤 실행합니다.

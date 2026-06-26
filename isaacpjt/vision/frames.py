@@ -458,9 +458,17 @@ def pixel_to_camera_ray(
         return np.array([x, y, 1.0], dtype=np.float64)
     if convention in ("isaac", "isaac-usd", "usd"):
         return np.array([x, -y, -1.0], dtype=np.float64)
+    if convention in (
+        "isaac-y-forward",
+        "isaac-camera",
+        "camera-y-forward",
+        "y-forward",
+    ):
+        return np.array([x, 1.0, y], dtype=np.float64)
     raise ValueError(
         "Unsupported camera_ray_convention="
-        f"{camera_ray_convention!r}; use 'ros-optical' or 'isaac-usd'."
+        f"{camera_ray_convention!r}; use 'ros-optical', 'isaac-usd', "
+        "or 'isaac-y-forward'."
     )
 
 
