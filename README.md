@@ -41,7 +41,7 @@ source /opt/ros/humble/setup.bash
 source ~/IsaacSim-ros_workspaces/humble_ws/install/setup.bash
 source ~/cobot3_ws/install/setup.bash
 
-ros2 launch carter_navigation carter_navigation_2d.launch.py map:=/home/yoonsik/IsaacSim-ros_workspaces/humble_ws/src/navigation/carter_navigation/maps/warehouse_prj1.yaml
+ros2 launch carter_navigation carter_navigation_2d.launch.py map:=/home/rokey/IsaacSim-ros_workspaces/humble_ws/src/navigation/carter_navigation/maps/integration_care_two.yaml
 ```
 
 
