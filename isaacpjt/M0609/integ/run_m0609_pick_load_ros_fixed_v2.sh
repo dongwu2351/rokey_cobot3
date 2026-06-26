@@ -9,7 +9,35 @@ set -eo pipefail
 #   - m0609_pick_load_ros_file_bridge.py
 #   - send_pick_load_command.py
 
-export ISAACSIM_PATH=${ISAACSIM_PATH:-/home/rokey/dev_ws/isaac_sim/isaacsim/_build/linux-x86_64/release}
+if [[ -n "${ISAACSIM_PATH:-}" ]]; then
+  if [[ ! -x "${ISAACSIM_PATH}/python.sh" ]]; then
+    echo "[WARN] ISAACSIM_PATH was set but python.sh was not found: ${ISAACSIM_PATH}/python.sh"
+    unset ISAACSIM_PATH
+  fi
+fi
+
+if [[ -z "${ISAACSIM_PATH:-}" ]]; then
+  ISAACSIM_CANDIDATES=(
+    "$HOME/dev_ws/isaac_sim/isaacsim"
+    "$HOME/Downloads/isaac-sim-standalone-5.1.0-linux-x86_64"
+    "$HOME/Downloads/isaac-sim-standalone-5.1 (1).0-linux-x86_64"
+    "/home/rokey/dev_ws/isaac_sim/isaacsim/_build/linux-x86_64/release"
+  )
+  for candidate in "${ISAACSIM_CANDIDATES[@]}"; do
+    if [[ -x "$candidate/python.sh" ]]; then
+      export ISAACSIM_PATH="$candidate"
+      break
+    fi
+  done
+fi
+
+if [[ -z "${ISAACSIM_PATH:-}" ]]; then
+  echo "[ERROR] Isaac Sim python.sh not found. Checked:" >&2
+  printf '  - %s/python.sh\n' "${ISAACSIM_CANDIDATES[@]}" >&2
+  echo "Set ISAACSIM_PATH explicitly, for example:" >&2
+  echo '  ISAACSIM_PATH="$HOME/dev_ws/isaac_sim/isaacsim" ./run_m0609_pick_load_ros_fixed_v2.sh' >&2
+  exit 1
+fi
 export M0609_PROJECT_DIR=${M0609_PROJECT_DIR:-$HOME/cobot3_ws/isaacpjt/M0609}
 export ROS_DISTRO=${ROS_DISTRO:-humble}
 
