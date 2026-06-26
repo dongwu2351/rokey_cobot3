@@ -106,6 +106,7 @@ GRIPPER_JOINTS = [
     for item in os.environ.get("GRIPPER_JOINTS", "finger_joint,right_inner_knuckle_joint").split(",")
     if item.strip()
 ]
+DEFAULT_ARM_JOINT_NAMES = [f"joint_{index}" for index in range(1, 7)]
 
 M0609_URDF_PATH = str(_THIS_DIR / "doosan-robot2/urdf/m0609_isaac_sim.urdf")
 M0609_DESCRIPTION_PATH = str(_THIS_DIR / "rmpflow/m0609_description.yaml")
@@ -215,6 +216,11 @@ ARM_JOINT_NAMES_ENV = [
     for item in os.environ.get("ARM_JOINT_NAMES", "").split(",")
     if item.strip()
 ]
+ARM_JOINT_ALLOW_INFER = os.environ.get("ARM_JOINT_ALLOW_INFER", "0").lower() in ("1", "true", "yes", "on")
+DISABLE_OTHER_ARTICULATIONS = os.environ.get(
+    "DISABLE_OTHER_ARTICULATIONS",
+    os.environ.get("DISABLE_NON_M0609_ARTICULATIONS", "1"),
+).lower() in ("1", "true", "yes", "on")
 
 ARM_JOINT_COMMAND_MODES = {
     "joint_control", "joint", "joints", "set_joint", "set_joints",
@@ -357,8 +363,8 @@ def _get_robot_dof_names(robot):
 def get_arm_joint_indices(robot):
     """Return articulation indices for M0609 arm joints 1~6.
 
-    If ARM_JOINT_NAMES is set, those names are used in order. Otherwise, the first
-    six non-gripper DOFs are used. This keeps the gripper finger DOFs untouched.
+    If ARM_JOINT_NAMES is set, those names are used in order. Otherwise the
+    M0609 default joint_1~joint_6 names are required.
     """
     dof_names = _get_robot_dof_names(robot)
     if not dof_names:
@@ -378,6 +384,17 @@ def get_arm_joint_indices(robot):
             raise RuntimeError(f"ARM_JOINT_NAMES must contain exactly 6 names. got={ARM_JOINT_NAMES_ENV}")
         return indices
 
+    if all(name in dof_names for name in DEFAULT_ARM_JOINT_NAMES):
+        return [dof_names.index(name) for name in DEFAULT_ARM_JOINT_NAMES]
+
+    if not ARM_JOINT_ALLOW_INFER:
+        raise RuntimeError(
+            f"M0609 arm joints {DEFAULT_ARM_JOINT_NAMES} were not found in robot.dof_names={dof_names}. "
+            "The articulation view may be bound to another robot. Restart Isaac after applying the "
+            "articulation-isolation patch, or set ARM_JOINT_NAMES='joint_1,joint_2,joint_3,joint_4,joint_5,joint_6'. "
+            "Set ARM_JOINT_ALLOW_INFER=1 only for legacy USDs whose arm joint names differ."
+        )
+
     gripper_name_set = set(GRIPPER_JOINTS)
     indices = []
     for i, name in enumerate(dof_names):
@@ -395,7 +412,7 @@ def get_arm_joint_indices(robot):
     if len(indices) < 6:
         raise RuntimeError(
             f"Could not infer six M0609 arm joints from dof_names={dof_names}. "
-            "Set ARM_JOINT_NAMES='joint1,joint2,...,joint6' to override."
+            "Set ARM_JOINT_NAMES='joint_1,joint_2,...,joint_6' to override."
         )
     return indices[:6]
 
@@ -614,7 +631,10 @@ def apply_arm_joint_command(robot, world, payload: dict) -> dict:
     for step in range(1, steps + 1):
         alpha = float(step) / float(steps)
         q = start * (1.0 - alpha) + target * alpha
-        robot.set_joint_positions(q)
+        robot.set_joint_positions(
+            q[arm_indices],
+            joint_indices=np.array(arm_indices, dtype=np.int32),
+        )
         world.step(render=ARM_JOINT_COMMAND_STEP_RENDER)
 
     final_q = _read_robot_joint_positions(
@@ -943,6 +963,44 @@ def fix_robot_articulation_root(robot_container_path: str, target_prim_path: str
     diagnose_robot_articulation_paths(robot_container_path)
 
 
+def disable_other_articulation_roots(target_prim_path: str):
+    """Keep only the M0609 articulation root active for this control process."""
+    stage = omni.usd.get_context().get_stage()
+    target_path = str(target_prim_path)
+    disabled = 0
+
+    print("\n" + "=" * 60)
+    print("[ARTICULATION ISOLATE] disable non-M0609 articulation roots")
+    print("=" * 60)
+    print(f"  keeping articulation = {target_path}")
+
+    for prim in stage.Traverse():
+        path = str(prim.GetPath())
+        if path == target_path:
+            continue
+
+        has_root_api = _has_api_safe(prim, UsdPhysics.ArticulationRootAPI)
+        has_physx_api = PhysxSchema is not None and _has_api_safe(prim, PhysxSchema.PhysxArticulationAPI)
+        if not has_root_api and not has_physx_api:
+            continue
+
+        removed = False
+        if has_root_api:
+            removed = _remove_api_safe(prim, UsdPhysics.ArticulationRootAPI, "ArticulationRootAPI") or removed
+        if has_physx_api:
+            removed = _remove_api_safe(prim, PhysxSchema.PhysxArticulationAPI, "PhysxArticulationAPI") or removed
+
+        if removed:
+            disabled += 1
+            print(f"  [ARTICULATION ISOLATE] disabled: {path}")
+
+    if disabled:
+        print(f"  [ARTICULATION ISOLATE] disabled other roots: {disabled}")
+    else:
+        print("  [ARTICULATION ISOLATE] no other articulation roots found")
+    return disabled
+
+
 def find_prim_path_by_name(root_path: str, name: str):
     stage = omni.usd.get_context().get_stage()
     root_prim = stage.GetPrimAtPath(root_path)
@@ -978,6 +1036,8 @@ def load_scene_usd():
 
     print(f"  [OK] scene USD = {scene_path}")
     fix_robot_articulation_root(ROBOT_CONTAINER_PRIM_PATH, ARTICULATION_ROOT_PRIM_PATH)
+    if DISABLE_OTHER_ARTICULATIONS:
+        disable_other_articulation_roots(ARTICULATION_ROOT_PRIM_PATH)
 
 
 def configure_drives():
@@ -1048,7 +1108,7 @@ def force_open_gripper_for_release(robot, world, steps=0, verbose=False):
 
 
 def initialize_robot(robot, world):
-    robot.initialize()
+    robot.initialize(physics_sim_view=world.physics_sim_view)
     robot.gripper.initialize(
         physics_sim_view=world.physics_sim_view,
         articulation_apply_action_func=robot.apply_action,
@@ -1121,7 +1181,8 @@ class FileCommandInterface:
                 return None
             payload = json.loads(self.command_file.read_text())
             command_id = str(payload.get("id") or int(time.time() * 1000))
-            if command_id == self._last_id and stamp == self._last_stamp:
+            if command_id == self._last_id:
+                self._last_stamp = stamp
                 return None
             self._last_stamp = stamp
             self._last_id = command_id

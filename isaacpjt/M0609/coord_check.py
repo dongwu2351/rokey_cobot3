@@ -1,14 +1,123 @@
+import argparse
+import json
 import math
+import os
+from pathlib import Path
+import re
+import time
 import numpy as np
-import omni.usd
 from pxr import Usd, UsdGeom, Gf
+
+try:
+    import omni.usd
+except Exception:
+    omni = None
 
 
 ROBOT_BASE_PATH = "/World/warehouse_prj2/assemble_finish/m0609_camera/m0609/base_link"
+ROBOT_BASE_PATH_ENV = "COORD_CHECK_ROBOT_BASE_PATH"
+VISION_RESULT_JSON_ENV = "COORD_CHECK_RESULT_JSON"
+PRIM_PATH_ENV = "COORD_CHECK_PRIM_PATH"
+PRIM_QUERY_ENV = "COORD_CHECK_PRIM_QUERY"
+USD_FILE_ENV = "COORD_CHECK_USD_FILE"
+OUTPUT_JSON_ENV = "COORD_CHECK_OUTPUT_JSON"
+MAX_MATCHES_ENV = "COORD_CHECK_MAX_MATCHES"
+VISION_RESULT_DIR = Path("/home/yoonsik/cobot3_ws/isaacpjt/vision/vlm_test")
+DEFAULT_OFFLINE_USD_FILE = Path("/home/yoonsik/cobot3_ws/isaacpjt/M0609/integration_first.usd")
+
+
+class StageUnavailableError(RuntimeError):
+    """Raised when a normal Python process cannot access an Isaac active stage."""
 
 
 def _np3(v):
     return np.array([float(v[0]), float(v[1]), float(v[2])], dtype=float)
+
+
+def _list3(v):
+    return [float(value) for value in np.asarray(v, dtype=float).reshape(3)]
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(
+        description=(
+            "Compare main_vision_ver1 YOLOE world XYZ with Isaac/USD prim "
+            "world bbox coordinates."
+        )
+    )
+    parser.add_argument("--vision-result-json", default=None)
+    parser.add_argument("--prim-path", default=None, help="Prim path or comma-separated prim paths.")
+    parser.add_argument("--prim-query", default=None, help="Name query used to find matching prim paths.")
+    parser.add_argument("--usd-file", default=None, help="Offline USD file. Omit inside Isaac active stage.")
+    parser.add_argument("--output-json", default=None, help="Optional report JSON path.")
+    parser.add_argument("--max-matches", type=int, default=None)
+    parser.add_argument("--robot-base-path", default=None)
+    parser.add_argument(
+        "--summarize-report",
+        default=None,
+        help="Summarize an existing coord_check report JSON and exit.",
+    )
+    parser.add_argument(
+        "--print-isaac-snippet",
+        action="store_true",
+        help="Print a Script Editor snippet for running the same check inside Isaac.",
+    )
+    args, _ = parser.parse_known_args()
+    return args
+
+
+def apply_cli_env(args):
+    values = {
+        PRIM_PATH_ENV: args.prim_path,
+        PRIM_QUERY_ENV: args.prim_query,
+        OUTPUT_JSON_ENV: args.output_json,
+        ROBOT_BASE_PATH_ENV: args.robot_base_path,
+    }
+    for key, value in values.items():
+        if value is not None:
+            os.environ[key] = str(value)
+    if args.vision_result_json is not None:
+        os.environ[VISION_RESULT_JSON_ENV] = str(
+            Path(args.vision_result_json).expanduser().resolve()
+        )
+    if args.usd_file is not None:
+        os.environ[USD_FILE_ENV] = str(Path(args.usd_file).expanduser().resolve())
+    if args.max_matches is not None:
+        os.environ[MAX_MATCHES_ENV] = str(args.max_matches)
+
+
+def get_robot_base_path():
+    return os.environ.get(ROBOT_BASE_PATH_ENV, ROBOT_BASE_PATH).strip()
+
+
+def output_report_path():
+    output = os.environ.get(OUTPUT_JSON_ENV, "").strip()
+    if not output:
+        return None
+
+    output_path = Path(output).expanduser()
+    if not output_path.is_absolute():
+        output_path = VISION_RESULT_DIR / output_path
+    return output_path
+
+
+def stage_unavailable_report_path(output_path: Path) -> Path:
+    return output_path.with_name(
+        f"{output_path.stem}_stage_unavailable{output_path.suffix or '.json'}"
+    )
+
+
+def resolve_existing_report_path(path_text: str | Path) -> Path:
+    path = Path(path_text).expanduser()
+    if path.is_absolute():
+        return path
+    cwd_path = Path.cwd() / path
+    if cwd_path.is_file():
+        return cwd_path
+    vlm_test_path = VISION_RESULT_DIR / path
+    if vlm_test_path.is_file():
+        return vlm_test_path
+    return cwd_path
 
 
 def quat_wxyz_to_rpy(q_wxyz, degrees=True):
@@ -46,8 +155,30 @@ def quat_wxyz_to_rpy(q_wxyz, degrees=True):
     return rpy
 
 
-def get_world_matrix(prim_path: str):
+def get_stage():
+    usd_file = os.environ.get(USD_FILE_ENV, "").strip()
+    if usd_file:
+        stage_path = Path(usd_file).expanduser()
+        stage = Usd.Stage.Open(str(stage_path))
+        if stage is None:
+            raise RuntimeError(f"USD file open failed: {stage_path}")
+        return stage
+
+    if omni is None:
+        raise StageUnavailableError(
+            "No Isaac/Omniverse active stage is available in this Python process. "
+            "Run this script inside Isaac's Script Editor/Python environment, or pass "
+            "--usd-file <scene.usd> for an offline USD check."
+        )
+
     stage = omni.usd.get_context().get_stage()
+    if stage is None:
+        raise RuntimeError("No active Isaac/Omniverse stage is available.")
+    return stage
+
+
+def get_world_matrix(prim_path: str):
+    stage = get_stage()
     prim = stage.GetPrimAtPath(prim_path)
 
     if not prim.IsValid():
@@ -103,7 +234,7 @@ def frame_to_world_xyz(local_xyz, frame_prim_path: str):
 
 
 def get_world_bbox_info(prim_path: str):
-    stage = omni.usd.get_context().get_stage()
+    stage = get_stage()
     prim = stage.GetPrimAtPath(prim_path)
 
     if not prim.IsValid():
@@ -119,6 +250,18 @@ def get_world_bbox_info(prim_path: str):
 
     bbox_min = _np3(bbox.GetMin())
     bbox_max = _np3(bbox.GetMax())
+    bbox_invalid = (
+        not np.all(np.isfinite(bbox_min))
+        or not np.all(np.isfinite(bbox_max))
+        or np.any(bbox_max < bbox_min)
+        or np.any(np.abs(bbox_min) > 1e20)
+        or np.any(np.abs(bbox_max) > 1e20)
+    )
+    if bbox_invalid:
+        raise RuntimeError(
+            f"Invalid bbox for {prim_path}. If this is an offline USD check, "
+            "referenced/payload assets may be unavailable locally."
+        )
     bbox_center = 0.5 * (bbox_min + bbox_max)
     bbox_size = bbox_max - bbox_min
 
@@ -131,19 +274,250 @@ def get_world_bbox_info(prim_path: str):
     }
 
 
+def _array_from_json(values):
+    if values is None:
+        return None
+    return np.asarray(values, dtype=float).reshape(3)
+
+
+def find_latest_vision_result_json():
+    explicit = os.environ.get(VISION_RESULT_JSON_ENV, "").strip()
+    if explicit:
+        path = Path(explicit).expanduser()
+        return path if path.is_file() else None
+
+    candidates = sorted(VISION_RESULT_DIR.glob("main_vision_ver1*_result.json"))
+    if not candidates:
+        return None
+    return max(candidates, key=lambda path: path.stat().st_mtime)
+
+
+def load_vision_world_result():
+    result_path = find_latest_vision_result_json()
+    if result_path is None:
+        return None, None
+
+    with result_path.open("r", encoding="utf-8") as file:
+        payload = json.load(file)
+
+    selected = payload.get("selected_result")
+    if not selected:
+        return result_path, None
+
+    predicted = _array_from_json(selected.get("predicted_object_world_xyz_m"))
+    detection = selected.get("selected_detection") or {}
+    estimate = selected.get("bbox_center_estimate") or {}
+    return result_path, {
+        "payload": payload,
+        "predicted_world": predicted,
+        "detection": detection,
+        "estimate": estimate,
+    }
+
+
+def _split_env_list(value: str):
+    return [item.strip() for item in value.split(",") if item.strip()]
+
+
+def _query_tokens(value: str):
+    return re.findall(r"[a-z0-9]+", value.lower())
+
+
+def _path_matches_query(path_text: str, query: str):
+    tokens = _query_tokens(query)
+    haystack = path_text.lower()
+    return bool(tokens) and all(token in haystack for token in tokens)
+
+
+def _max_matches():
+    raw = os.environ.get(MAX_MATCHES_ENV, "").strip()
+    if not raw:
+        return 10
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        print(f"[WARN] {MAX_MATCHES_ENV} 값이 정수가 아닙니다. 기본값 10을 사용합니다.")
+        return 10
+
+
+def _vision_label_query():
+    _, vision = load_vision_world_result()
+    if vision is None:
+        return None
+    label = vision["detection"].get("label")
+    return str(label) if label else None
+
+
+def find_matching_prim_paths(stage, queries, max_matches=10):
+    matches = []
+    seen = set()
+    for prim in stage.Traverse():
+        path_text = str(prim.GetPath())
+        if path_text in seen:
+            continue
+        if any(_path_matches_query(path_text, query) for query in queries):
+            seen.add(path_text)
+            matches.append(path_text)
+            if len(matches) >= max_matches:
+                break
+    return matches
+
+
+def get_target_prim_paths():
+    explicit = os.environ.get(PRIM_PATH_ENV, "").strip()
+    if explicit:
+        return _split_env_list(explicit)
+
+    stage = get_stage()
+
+    if omni is not None and not os.environ.get(USD_FILE_ENV, "").strip():
+        selection = list(omni.usd.get_context().get_selection().get_selected_prim_paths())
+        if selection:
+            return selection
+
+    query_text = os.environ.get(PRIM_QUERY_ENV, "").strip()
+    queries = _split_env_list(query_text)
+    if not queries:
+        label_query = _vision_label_query()
+        if label_query:
+            queries = [label_query]
+
+    if queries:
+        matches = find_matching_prim_paths(stage, queries, max_matches=_max_matches())
+        if matches:
+            print(f"[INFO] prim query {queries} -> {len(matches)} candidate(s)")
+            return matches
+        print(f"[WARN] prim query {queries} 에 맞는 prim을 찾지 못했습니다.")
+
+    if omni is None:
+        raise RuntimeError(
+            f"No selected prim is available outside Isaac. Set {PRIM_PATH_ENV}=<prim path> "
+            f"or {PRIM_QUERY_ENV}=<name query>."
+        )
+
+    return []
+
+
+def print_vision_comparison(prim_path: str, prim_xyz, bbox):
+    result_path, vision = load_vision_world_result()
+    if result_path is None:
+        print("[VISION] 비교할 result json이 없습니다.")
+        print(f"[VISION] 필요하면 {VISION_RESULT_JSON_ENV}=<json path> 를 지정하세요.")
+        return None
+
+    print("[VISION] result json       :", result_path)
+    if vision is None:
+        print("[VISION] selected_result가 없습니다. YOLOE detection부터 확인하세요.")
+        return None
+
+    predicted = vision["predicted_world"]
+    detection = vision["detection"]
+    estimate = vision["estimate"]
+    if predicted is None:
+        print("[VISION] predicted_object_world_xyz_m이 없습니다.")
+        return None
+
+    bbox_center = np.asarray(bbox["bbox_center"], dtype=float).reshape(3)
+    prim_xyz = np.asarray(prim_xyz, dtype=float).reshape(3)
+    bbox_delta = predicted - bbox_center
+    xyz_delta = predicted - prim_xyz
+    bbox_offset = bbox_center - predicted
+    xyz_offset = prim_xyz - predicted
+
+    print("[VISION] label/conf        :", detection.get("label"), detection.get("confidence"))
+    print("[VISION] bbox center uv    :", np.round(estimate.get("bbox_center_uv", []), 3))
+    print("[VISION] depth [m]         :", estimate.get("depth_m"))
+    print("[VISION] predicted world   :", np.round(predicted, 6))
+    print("[VISION] delta vs bbox ctr :", np.round(bbox_delta, 6), "norm=", round(float(np.linalg.norm(bbox_delta)), 6))
+    print("[VISION] delta vs prim xyz :", np.round(xyz_delta, 6), "norm=", round(float(np.linalg.norm(xyz_delta)), 6))
+    print("[VISION] offset to bbox ctr:", np.round(bbox_offset, 6))
+    print("[VISION] prim compared     :", prim_path)
+    return {
+        "vision_result_json": str(result_path),
+        "prim_path": prim_path,
+        "vision_label": detection.get("label"),
+        "vision_confidence": detection.get("confidence"),
+        "bbox_center_uv": estimate.get("bbox_center_uv"),
+        "depth_m": estimate.get("depth_m"),
+        "predicted_world_xyz_m": _list3(predicted),
+        "prim_world_xyz_m": _list3(prim_xyz),
+        "prim_bbox_center_world_xyz_m": _list3(bbox_center),
+        "delta_vs_prim_bbox_center_xyz_m": _list3(bbox_delta),
+        "delta_vs_prim_bbox_center_norm_m": float(np.linalg.norm(bbox_delta)),
+        "delta_vs_prim_xyz_m": _list3(xyz_delta),
+        "delta_vs_prim_xyz_norm_m": float(np.linalg.norm(xyz_delta)),
+        "recommended_world_offset_to_bbox_center_xyz_m": _list3(bbox_offset),
+        "recommended_world_offset_to_prim_xyz_m": _list3(xyz_offset),
+    }
+
+
+def get_best_vision_match(reports):
+    candidates = []
+    for report in reports:
+        comparison = report.get("vision_comparison")
+        if not comparison:
+            continue
+        norm = comparison.get("delta_vs_prim_bbox_center_norm_m")
+        if norm is None:
+            continue
+        candidates.append((float(norm), comparison))
+    if not candidates:
+        return None
+    return min(candidates, key=lambda item: item[0])[1]
+
+
+def print_best_vision_match(reports):
+    best = get_best_vision_match(reports)
+    if best is None:
+        print("[VISION] best match        : unavailable")
+        return None
+
+    print("[VISION] best match        :", best["prim_path"])
+    print(
+        "[VISION] best bbox delta   :",
+        np.round(best["delta_vs_prim_bbox_center_xyz_m"], 6),
+        "norm=",
+        round(float(best["delta_vs_prim_bbox_center_norm_m"]), 6),
+    )
+    print(
+        "[VISION] best bbox offset  :",
+        np.round(best["recommended_world_offset_to_bbox_center_xyz_m"], 6),
+    )
+    print(
+        "[VISION] best prim delta   :",
+        np.round(best["delta_vs_prim_xyz_m"], 6),
+        "norm=",
+        round(float(best["delta_vs_prim_xyz_norm_m"]), 6),
+    )
+    return best
+
+
 def print_selected_prim_pose():
-    selection = omni.usd.get_context().get_selection().get_selected_prim_paths()
+    selection = get_target_prim_paths()
 
     if not selection:
         print("[WARN] 선택된 prim이 없습니다.")
-        return
+        print(f"[WARN] 또는 {PRIM_PATH_ENV}=<prim path> 를 지정하세요.")
+        return []
 
+    reports = []
     for prim_path in selection:
-        xyz, rpy, quat = get_world_xyz_rpy(prim_path, degrees=True)
-        bbox = get_world_bbox_info(prim_path)
-
         print("=" * 80)
         print("prim path               :", prim_path)
+        try:
+            xyz, rpy, quat = get_world_xyz_rpy(prim_path, degrees=True)
+            bbox = get_world_bbox_info(prim_path)
+        except Exception as exc:
+            print("[ERROR] prim check failed:", exc)
+            reports.append(
+                {
+                    "prim_path": prim_path,
+                    "error": str(exc),
+                }
+            )
+            print("=" * 80)
+            continue
+
         print(f"world xyz [m]           : x={xyz[0]:.6f}, y={xyz[1]:.6f}, z={xyz[2]:.6f}")
         print(f"world rpy [deg]         : roll={rpy[0]:.6f}, pitch={rpy[1]:.6f}, yaw={rpy[2]:.6f}")
         print(f"quat wxyz               : w={quat[0]:.6f}, x={quat[1]:.6f}, y={quat[2]:.6f}, z={quat[3]:.6f}")
@@ -152,17 +526,215 @@ def print_selected_prim_pose():
         print("bbox max world [m]      :", np.round(bbox["bbox_max"], 6))
         print("bbox size [m]           :", np.round(bbox["bbox_size"], 6))
         print("bbox bottom z [m]       :", round(bbox["bottom_z"], 6))
+        comparison = print_vision_comparison(prim_path, xyz, bbox)
+        report = {
+            "prim_path": prim_path,
+            "prim_world_xyz_m": _list3(xyz),
+            "prim_world_rpy_deg": _list3(rpy),
+            "prim_quat_wxyz": _list3(quat[:3]) + [float(quat[3])],
+            "bbox_center_world_xyz_m": _list3(bbox["bbox_center"]),
+            "bbox_min_world_xyz_m": _list3(bbox["bbox_min"]),
+            "bbox_max_world_xyz_m": _list3(bbox["bbox_max"]),
+            "bbox_size_m": _list3(bbox["bbox_size"]),
+            "bbox_bottom_z_m": float(bbox["bottom_z"]),
+            "vision_comparison": comparison,
+        }
 
         try:
-            local_xyz = world_to_frame_xyz(xyz, ROBOT_BASE_PATH)
-            local_bbox_center = world_to_frame_xyz(bbox["bbox_center"], ROBOT_BASE_PATH)
+            robot_base_path = get_robot_base_path()
+            get_world_matrix(robot_base_path)
+            local_xyz = world_to_frame_xyz(xyz, robot_base_path)
+            local_bbox_center = world_to_frame_xyz(bbox["bbox_center"], robot_base_path)
 
             print("robot-base local xyz    :", np.round(local_xyz, 6))
             print("robot-base local bbox   :", np.round(local_bbox_center, 6))
+            report["robot_base_path"] = robot_base_path
+            report["robot_base_local_xyz_m"] = _list3(local_xyz)
+            report["robot_base_local_bbox_center_m"] = _list3(local_bbox_center)
         except Exception as exc:
             print("[WARN] robot-base local 변환 실패:", exc)
 
+        reports.append(report)
         print("=" * 80)
+    return reports
 
 
-print_selected_prim_pose()
+def save_reports_if_requested(reports):
+    output_path = output_report_path()
+    if output_path is None:
+        return None
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    best_match = get_best_vision_match(reports)
+    payload = {
+        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "status": "ok" if best_match is not None else "no_best_match",
+        "vision_result_json_env": os.environ.get(VISION_RESULT_JSON_ENV),
+        "prim_path_env": os.environ.get(PRIM_PATH_ENV),
+        "prim_query_env": os.environ.get(PRIM_QUERY_ENV),
+        "usd_file_env": os.environ.get(USD_FILE_ENV),
+        "max_matches_env": os.environ.get(MAX_MATCHES_ENV),
+        "robot_base_path_env": os.environ.get(ROBOT_BASE_PATH_ENV),
+        "robot_base_path_default": ROBOT_BASE_PATH,
+        "best_match": best_match,
+        "reports": reports,
+    }
+    output_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    print("[VISION] comparison json saved:", output_path)
+    return output_path
+
+
+def summarize_report(report_path_text):
+    report_path = resolve_existing_report_path(report_path_text)
+    payload = json.loads(report_path.read_text(encoding="utf-8"))
+    status = payload.get("status") or ("ok" if payload.get("best_match") else "unknown")
+    print("[REPORT] path   :", report_path)
+    print("[REPORT] status :", status)
+
+    if status == "stage_unavailable":
+        print("[REPORT] note   : this is not an active-stage comparison result.")
+        print("[REPORT] error  :", payload.get("error"))
+        print("[REPORT] vision :", payload.get("vision_result_json"))
+        print("[REPORT] label  :", payload.get("vision_selected_label"))
+        print("[REPORT] world  :", payload.get("vision_predicted_world_xyz_m"))
+        print(
+            "[REPORT] action : run coord_check_active_stage_batch.py inside Isaac Script Editor."
+        )
+        for hint in payload.get("hints") or []:
+            print("[HINT]", hint)
+        return 2
+
+    best = payload.get("best_match")
+    if not best:
+        print("[REPORT] best_match: unavailable")
+        reports = payload.get("reports") or []
+        error_count = sum(1 for report in reports if report.get("error"))
+        print("[REPORT] reports:", len(reports), "errors:", error_count)
+        for report in reports[:5]:
+            if report.get("error"):
+                print("[REPORT] error:", report.get("prim_path"), report.get("error"))
+        return 1
+
+    print("[REPORT] best prim :", best.get("prim_path"))
+    print("[REPORT] label/conf:", best.get("vision_label"), best.get("vision_confidence"))
+    print("[REPORT] predicted :", np.round(best.get("predicted_world_xyz_m"), 6))
+    print("[REPORT] bbox ctr  :", np.round(best.get("prim_bbox_center_world_xyz_m"), 6))
+    print(
+        "[REPORT] delta     :",
+        np.round(best.get("delta_vs_prim_bbox_center_xyz_m"), 6),
+        "norm=",
+        round(float(best.get("delta_vs_prim_bbox_center_norm_m")), 6),
+    )
+    print("[REPORT] offset    :", np.round(best.get("recommended_world_offset_to_bbox_center_xyz_m"), 6))
+    return 0
+
+
+def stage_unavailable_hints():
+    hints = [
+        "일반 터미널의 python3는 현재 열려 있는 Isaac/Omniverse stage에 붙을 수 없습니다.",
+        "정확한 active-stage bbox 비교는 Isaac Script Editor 또는 Isaac Python 안에서 실행해야 합니다.",
+        "터미널에서 오프라인 USD를 검사하려면 --usd-file <scene.usd>를 함께 넘기세요.",
+    ]
+    if DEFAULT_OFFLINE_USD_FILE.is_file():
+        hints.append(
+            "오프라인 예시: --usd-file "
+            f"{DEFAULT_OFFLINE_USD_FILE}"
+        )
+    hints.append(
+        "단, offline USD는 remote/payload asset이 로컬에서 안 열리면 bbox가 invalid일 수 있습니다."
+    )
+    return hints
+
+
+def build_isaac_script_editor_snippet():
+    lines = ["import os"]
+    for env_name in (
+        VISION_RESULT_JSON_ENV,
+        PRIM_PATH_ENV,
+        PRIM_QUERY_ENV,
+        OUTPUT_JSON_ENV,
+        MAX_MATCHES_ENV,
+        ROBOT_BASE_PATH_ENV,
+    ):
+        value = os.environ.get(env_name, "")
+        if value:
+            lines.append(f"os.environ[{json.dumps(env_name)}] = {json.dumps(value)}")
+
+    usd_file = os.environ.get(USD_FILE_ENV, "")
+    if usd_file:
+        lines.append(f"os.environ[{json.dumps(USD_FILE_ENV)}] = {json.dumps(usd_file)}")
+    else:
+        lines.append(f"os.environ.pop({json.dumps(USD_FILE_ENV)}, None)")
+
+    lines.append('exec(open("/home/yoonsik/cobot3_ws/isaacpjt/M0609/coord_check.py").read())')
+    return "\n".join(lines)
+
+
+def print_isaac_script_editor_snippet():
+    print(build_isaac_script_editor_snippet())
+
+
+def print_stage_unavailable_help(exc):
+    print("[ERROR]", exc)
+    for hint in stage_unavailable_hints():
+        print("[HINT]", hint)
+    print("[HINT] Isaac Script Editor 예시:")
+    print_isaac_script_editor_snippet()
+
+
+def save_stage_unavailable_report(exc):
+    output_path = output_report_path()
+    if output_path is None:
+        return None
+    output_path = stage_unavailable_report_path(output_path)
+
+    result_path, vision = load_vision_world_result()
+    payload = {
+        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "status": "stage_unavailable",
+        "error": str(exc),
+        "hints": stage_unavailable_hints(),
+        "vision_result_json_env": os.environ.get(VISION_RESULT_JSON_ENV),
+        "vision_result_json": str(result_path) if result_path is not None else None,
+        "vision_selected_label": (
+            vision["detection"].get("label") if vision is not None else None
+        ),
+        "vision_predicted_world_xyz_m": (
+            _list3(vision["predicted_world"]) if vision is not None else None
+        ),
+        "prim_path_env": os.environ.get(PRIM_PATH_ENV),
+        "prim_query_env": os.environ.get(PRIM_QUERY_ENV),
+        "usd_file_env": os.environ.get(USD_FILE_ENV),
+        "output_json_env": os.environ.get(OUTPUT_JSON_ENV),
+        "reports": [],
+        "best_match": None,
+    }
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    print("[VISION] stage-unavailable report saved:", output_path)
+    return output_path
+
+
+def main():
+    args = parse_args()
+    if args.summarize_report:
+        return summarize_report(args.summarize_report)
+    apply_cli_env(args)
+    if args.print_isaac_snippet:
+        print_isaac_script_editor_snippet()
+        return 0
+    try:
+        reports = print_selected_prim_pose()
+    except StageUnavailableError as exc:
+        print_stage_unavailable_help(exc)
+        save_stage_unavailable_report(exc)
+        return 2
+    print_best_vision_match(reports)
+    save_reports_if_requested(reports)
+    if reports and all(report.get("error") for report in reports):
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

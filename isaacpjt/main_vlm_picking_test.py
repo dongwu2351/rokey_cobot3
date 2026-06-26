@@ -53,8 +53,10 @@ from sensor_msgs.msg import CameraInfo, Image
 from tf2_ros import Buffer, TransformException, TransformListener
 
 from vision.frames import (
+    DEFAULT_AMR_FRAME,
     DEFAULT_CAMERA_FRAME,
     DEFAULT_CAMERA_INFO_TOPIC,
+    DEFAULT_END_EFFECTOR_FRAME,
     DEFAULT_RGB_TOPIC,
     DEFAULT_WORLD_FRAME,
     FrameTransform,
@@ -75,6 +77,7 @@ DEFAULT_D455I_RGB_WIDTH = 1280
 DEFAULT_D455I_RGB_HEIGHT = 800
 DEFAULT_D455I_RGB_HFOV_DEG = 90.0
 DEFAULT_D455I_RGB_VFOV_DEG = 65.0
+M0609_COMMAND_FRAMES = {"world", "odom", "map", "robot_local", "base", "base_link"}
 
 
 @dataclass(frozen=True)
@@ -206,6 +209,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--camera-info-topic", default=DEFAULT_CAMERA_INFO_TOPIC)
     parser.add_argument("--world-frame", default=DEFAULT_WORLD_FRAME)
     parser.add_argument("--camera-frame", default=None)
+    parser.add_argument("--end-effector-frame", default=DEFAULT_END_EFFECTOR_FRAME)
+    parser.add_argument("--robot-base-frame", default=DEFAULT_AMR_FRAME)
     parser.add_argument("--timeout", type=float, default=10.0)
     parser.add_argument("--lookup-timeout", type=float, default=0.3)
     parser.add_argument("--warmup-sec", type=float, default=1.0)
@@ -267,14 +272,62 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--fallback-rgb-vfov-deg", type=float, default=DEFAULT_D455I_RGB_VFOV_DEG)
     parser.add_argument(
         "--camera-ray-convention",
-        choices=("isaac-usd", "ros-optical"),
-        default="isaac-usd",
-        help="Isaac USD cameras look along -Z; ROS optical cameras look along +Z.",
+        choices=("isaac-y-forward", "isaac-usd", "ros-optical"),
+        default="isaac-y-forward",
+        help=(
+            "Use isaac-y-forward for the current /rgb Camera TF, where local "
+            "+Y is depth/forward and local +Z is image-down."
+        ),
     )
 
     parser.add_argument("--send-pick", action="store_true")
-    parser.add_argument("--drop-world", nargs=3, type=float, metavar=("X", "Y", "Z"))
+    parser.add_argument("--drop-world", "--end", dest="drop_world", nargs=3, type=float, metavar=("X", "Y", "Z"))
+    parser.add_argument(
+        "--pick-command-frame",
+        choices=sorted(M0609_COMMAND_FRAMES),
+        default=None,
+        help=(
+            "Frame label sent to the M0609 pick/load controller. Defaults to "
+            "--world-frame when supported, otherwise world."
+        ),
+    )
+    parser.add_argument(
+        "--pick-start-source",
+        choices=("grasp-center", "object-center"),
+        default="grasp-center",
+        help="World point used as the M0609 pick start before optional offset.",
+    )
+    parser.add_argument("--pick-offset", nargs=3, type=float, default=None, metavar=("X", "Y", "Z"))
+    parser.add_argument("--pick-offset-mm", nargs=3, type=float, default=None, metavar=("X", "Y", "Z"))
+    parser.add_argument(
+        "--pick-offset-report",
+        default=None,
+        help="coord_check JSON report whose best_match offset is added in world frame.",
+    )
+    parser.add_argument(
+        "--pick-offset-report-target",
+        choices=("bbox-center", "prim-xyz"),
+        default="bbox-center",
+        help="Which coord_check recommended offset to use from --pick-offset-report.",
+    )
+    parser.add_argument(
+        "--pick-offset-frame",
+        choices=("world", "camera", "end_effector", "robot_base"),
+        default="world",
+    )
+    parser.add_argument(
+        "--pick-offset-rotation-mode",
+        choices=("yaw-only", "full-3d"),
+        default="yaw-only",
+    )
+    parser.add_argument(
+        "--gripper-close-joint",
+        type=float,
+        default=None,
+        help="Direct close joint target for coord_only pick. 0.0=open, about 0.5=strongly closed.",
+    )
     parser.add_argument("--allow-uncentered-pick", action="store_true")
+    parser.add_argument("--pick-discovery-timeout", type=float, default=3.0)
     parser.add_argument("--pick-result-timeout", type=float, default=120.0)
     return parser.parse_args(remove_ros_args()[1:])
 
@@ -908,6 +961,8 @@ def save_result_json(
         "reference_world": args.reference_world,
         "reference_world_xy": args.reference_world_xy,
         "reference_frame": reference_frame_from_args(args),
+        "pick_offset_report": args.pick_offset_report,
+        "pick_offset_report_target": args.pick_offset_report_target,
         "center_tolerance_px": args.center_tolerance_px,
         "detections": [detection_to_dict(item) for item in detections],
         "selected_plan": plan_to_dict(plan) if plan is not None else None,
@@ -951,7 +1006,178 @@ def print_plan(plan: PickingPlan) -> None:
     print("======================================")
 
 
-def maybe_send_pick(node: Node, args: argparse.Namespace, plan: PickingPlan) -> bool:
+def pick_offset_from_args(args: argparse.Namespace) -> np.ndarray:
+    if args.pick_offset_mm is not None:
+        return np.asarray(args.pick_offset_mm, dtype=np.float64).reshape(3) / 1000.0
+    if args.pick_offset is not None:
+        return np.asarray(args.pick_offset, dtype=np.float64).reshape(3)
+    return np.zeros(3, dtype=np.float64)
+
+
+def resolve_report_path(path_text: str | Path) -> Path:
+    path = Path(path_text).expanduser()
+    if path.is_absolute():
+        return path
+    cwd_path = Path.cwd() / path
+    if cwd_path.is_file():
+        return cwd_path
+    vlm_test_path = DEFAULT_OUTPUT_DIR / path
+    if vlm_test_path.is_file():
+        return vlm_test_path
+    return cwd_path
+
+
+def pick_offset_from_coord_check_report(args: argparse.Namespace) -> np.ndarray:
+    if not args.pick_offset_report:
+        return np.zeros(3, dtype=np.float64)
+
+    report_path = resolve_report_path(args.pick_offset_report)
+    try:
+        payload = json.loads(report_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise RuntimeError(f"Failed to read --pick-offset-report {report_path}: {exc}") from exc
+
+    status = payload.get("status")
+    if status and status != "ok":
+        raise RuntimeError(
+            f"--pick-offset-report is not a valid coord_check comparison "
+            f"(status={status!r}): {report_path}"
+        )
+
+    best = payload.get("best_match")
+    if not best:
+        raise RuntimeError(f"--pick-offset-report has no best_match: {report_path}")
+
+    if args.pick_offset_report_target == "prim-xyz":
+        key = "recommended_world_offset_to_prim_xyz_m"
+    else:
+        key = "recommended_world_offset_to_bbox_center_xyz_m"
+    values = best.get(key)
+    if values is None:
+        raise RuntimeError(f"--pick-offset-report missing {key}: {report_path}")
+    return np.asarray(values, dtype=np.float64).reshape(3)
+
+
+def yaw_only_rotation_matrix(transform: FrameTransform) -> np.ndarray:
+    yaw = float(transform.rpy_rad[2])
+    cos_yaw = math.cos(yaw)
+    sin_yaw = math.sin(yaw)
+    return np.array(
+        [
+            [cos_yaw, -sin_yaw, 0.0],
+            [sin_yaw, cos_yaw, 0.0],
+            [0.0, 0.0, 1.0],
+        ],
+        dtype=np.float64,
+    )
+
+
+def offset_rotation_from_transform(transform: FrameTransform, mode: str) -> np.ndarray:
+    if mode == "full-3d":
+        return transform.rotation_matrix
+    return yaw_only_rotation_matrix(transform)
+
+
+def resolve_pick_offset_world(
+    camera_client: OneShotCameraClient,
+    camera_pose: FrameTransform,
+    args: argparse.Namespace,
+) -> np.ndarray:
+    offset = pick_offset_from_args(args)
+    report_offset_world = pick_offset_from_coord_check_report(args)
+
+    frame = str(args.pick_offset_frame).strip()
+    if frame == "world":
+        manual_offset_world = offset
+    elif frame == "camera":
+        transform = camera_pose
+        manual_offset_world = (
+            offset_rotation_from_transform(transform, args.pick_offset_rotation_mode) @ offset
+            if np.any(offset)
+            else offset
+        )
+    elif frame == "end_effector":
+        transform = camera_client.lookup_transform(
+            target_frame=args.world_frame,
+            source_frame=args.end_effector_frame,
+            timeout_sec=args.lookup_timeout,
+        )
+        manual_offset_world = (
+            offset_rotation_from_transform(transform, args.pick_offset_rotation_mode) @ offset
+            if np.any(offset)
+            else offset
+        )
+    elif frame == "robot_base":
+        transform = camera_client.lookup_transform(
+            target_frame=args.world_frame,
+            source_frame=args.robot_base_frame,
+            timeout_sec=args.lookup_timeout,
+        )
+        manual_offset_world = (
+            offset_rotation_from_transform(transform, args.pick_offset_rotation_mode) @ offset
+            if np.any(offset)
+            else offset
+        )
+    else:
+        raise RuntimeError(f"Unsupported pick offset frame: {frame}")
+
+    return manual_offset_world + report_offset_world
+
+
+def pick_command_frame_from_args(args: argparse.Namespace) -> str:
+    if args.pick_command_frame:
+        return str(args.pick_command_frame).strip().lower()
+    world_frame = str(args.world_frame).strip().lower()
+    if world_frame in M0609_COMMAND_FRAMES:
+        return world_frame
+    return "world"
+
+
+def pick_start_from_plan(
+    plan: PickingPlan,
+    camera_client: OneShotCameraClient,
+    camera_pose: FrameTransform,
+    args: argparse.Namespace,
+) -> tuple[np.ndarray, np.ndarray]:
+    if args.pick_start_source == "object-center":
+        base_start = np.asarray(plan.object_world_xyz, dtype=np.float64).reshape(3)
+    else:
+        base_start = np.asarray(plan.grasp_line.center_world_xyz, dtype=np.float64).reshape(3)
+    offset_world = resolve_pick_offset_world(camera_client, camera_pose, args)
+    return base_start + offset_world, offset_world
+
+
+def pick_command_metadata(
+    plan: PickingPlan,
+    pick_start_world: np.ndarray,
+    offset_world: np.ndarray,
+    args: argparse.Namespace,
+) -> dict[str, object]:
+    return {
+        "label": plan.detection.label,
+        "confidence": float(plan.detection.confidence),
+        "object_world_xyz_m": array_to_list(plan.object_world_xyz),
+        "grasp_center_world_xyz_m": array_to_list(plan.grasp_line.center_world_xyz),
+        "pick_start_world_xyz_m": array_to_list(pick_start_world),
+        "pick_offset_world_xyz_m": array_to_list(offset_world),
+        "pick_start_source": args.pick_start_source,
+        "pick_offset_frame": args.pick_offset_frame,
+        "pick_offset_rotation_mode": args.pick_offset_rotation_mode,
+        "pick_offset_report": args.pick_offset_report,
+        "pick_offset_report_target": args.pick_offset_report_target,
+        "grasp_yaw_world_deg": float(plan.grasp_line.yaw_world_deg),
+        "pixel_error_uv": list(plan.pixel_error_uv),
+        "centered": bool(plan.centered),
+    }
+
+
+def maybe_send_pick(
+    node: Node,
+    camera_client: OneShotCameraClient,
+    camera_pose: FrameTransform,
+    args: argparse.Namespace,
+    plan: PickingPlan,
+) -> bool:
     if not args.send_pick:
         return True
     if not plan.centered and not args.allow_uncentered_pick:
@@ -973,12 +1199,36 @@ def maybe_send_pick(node: Node, args: argparse.Namespace, plan: PickingPlan) -> 
         done["success"] = bool(result.success)
 
     client = PickLoadClient(node)
+    try:
+        pick_start, offset_world = pick_start_from_plan(plan, camera_client, camera_pose, args)
+    except Exception as exc:
+        node.get_logger().error(f"failed to resolve pick start/offset: {exc}")
+        return False
+
+    command_frame = pick_command_frame_from_args(args)
+    if command_frame != str(args.world_frame).strip().lower():
+        node.get_logger().warning(
+            f"Planning frame is {args.world_frame!r}, sending M0609 command as {command_frame!r}."
+        )
     request = PickLoadRequest(
-        start=array_to_list(plan.grasp_line.center_world_xyz),
+        start=array_to_list(pick_start),
         end=[float(value) for value in args.drop_world],
-        frame=args.world_frame,
+        frame=command_frame,
+        gripper_width_m=None if args.gripper_close_joint is not None else 0.05,
+        gripper_close_joint=args.gripper_close_joint,
+        metadata=pick_command_metadata(plan, pick_start, offset_world, args),
     )
-    client.send(request, on_done=on_done, result_timeout_sec=args.pick_result_timeout)
+    command_id = client.send(
+        request,
+        on_done=on_done,
+        result_timeout_sec=args.pick_result_timeout,
+        discovery_timeout_sec=args.pick_discovery_timeout,
+    )
+    node.get_logger().info(
+        "M0609 pick command issued "
+        f"id={command_id}, frame={command_frame}, "
+        f"start={format_vec(request.start)}, end={format_vec(request.end)}"
+    )
 
     deadline = time.monotonic() + max(0.1, float(args.pick_result_timeout))
     while rclpy.ok() and not done["finished"] and time.monotonic() < deadline:
@@ -1080,7 +1330,7 @@ def main() -> int:
             print(f"mask saved                : {saved_mask}")
         print(f"result json saved         : {result_json_path}")
 
-        if not maybe_send_pick(node, args, plan):
+        if not maybe_send_pick(node, camera_client, camera_pose, args, plan):
             return 3
         return 0
     finally:

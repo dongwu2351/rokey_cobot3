@@ -15,7 +15,15 @@ def main():
     parser.add_argument("--start", nargs=3, type=float, default=None, metavar=("X", "Y", "Z"))
     parser.add_argument("--end", nargs=3, type=float, default=None, metavar=("X", "Y", "Z"))
     parser.add_argument("--topic", default="/m0609/pick_load_command")
-    parser.add_argument("--frame", default="world", choices=["world", "robot_local"], help="Coordinate frame of --start/--end. Default: world")
+    parser.add_argument(
+        "--frame",
+        default="world",
+        choices=["world", "odom", "map", "robot_local", "base", "base_link"],
+        help=(
+            "Coordinate frame of --start/--end. odom/map are treated as "
+            "world passthrough by the Isaac controller."
+        ),
+    )
     parser.add_argument("--gripper-close-joint", type=float, default=None, help="Direct close joint target copied to both gripper links. 0.0=open, about 0.5=strongly closed")
     parser.add_argument("--gripper-close-joints", nargs=2, type=float, default=None, metavar=("LEFT", "RIGHT"), help="Direct close joint targets for the two gripper links/fingers")
     parser.add_argument("--gripper-link-values", nargs=2, type=float, default=None, metavar=("LEFT", "RIGHT"), help="Alias of --gripper-close-joints")
