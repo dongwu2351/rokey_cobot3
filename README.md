@@ -25,6 +25,18 @@ bash run_m0609_pick_load_ros.sh
 
 이 터미널이 `/m0609/pick_load_command`를 받아 `/tmp/m0609_pick_load_command.json`으로 넘기고, Isaac Sim에서 M0609 pick/load를 실제 수행합니다. AMR과 M0609 통합 실행을 하려면 이 터미널이 먼저 켜져 있어야 합니다.
 
+
+터미널 1-2: rviz2 실행
+
+```bash
+source /opt/ros/humble/setup.bash
+source ~/IsaacSim-ros_workspaces/humble_ws/install/setup.bash
+source ~/cobot3_ws/install/setup.bash
+
+ros2 launch carter_navigation carter_navigation_2d.launch.py map:=/home/yoonsik/IsaacSim-ros_workspaces/humble_ws/src/navigation/carter_navigation/maps/warehouse_prj1.yaml
+```
+
+
 터미널 2-A: AMR 이동 후 M0609 pick/load 통합 실행
 
 ```bash
