@@ -17,8 +17,8 @@ DEFAULT_STATUS_TOPIC = "/m0609/pick_load_status"
 DEFAULT_FRAME = "world"
 DEFAULT_GRIPPER_WIDTH_M = 0.05
 
-DONE_STATES = {"done"}
-ERROR_STATES = {"error", "command_error", "failed"}
+DONE_STATES = {"done", "joint_done", "gripper_done"}
+ERROR_STATES = {"error", "command_error", "failed", "joint_error", "gripper_error"}
 
 
 @dataclass
@@ -164,6 +164,33 @@ class PickLoadClient:
 
         self.node.get_logger().info(f"sent M0609 pick/load command: {msg.data}")
         return self.active_command_id
+
+    def send_arm_joints_deg(
+        self,
+        joints_deg: Sequence[float],
+        on_done: PickLoadDoneCallback | None = None,
+        steps: int = 60,
+        repeat: int = 3,
+        period: float = 0.20,
+        result_timeout_sec: float | None = 60.0,
+    ) -> str:
+        if len(joints_deg) != 6:
+            raise ValueError("joints_deg must contain exactly 6 values")
+
+        payload = {
+            "id": str(int(time.time() * 1000)),
+            "mode": "joint_control",
+            "frame": DEFAULT_FRAME,
+            "arm_joints_deg": [float(value) for value in joints_deg],
+            "joint_steps": int(steps),
+        }
+        return self.send_payload(
+            payload,
+            on_done=on_done,
+            repeat=repeat,
+            period=period,
+            result_timeout_sec=result_timeout_sec,
+        )
 
     def _publish_pending_once(self) -> None:
         if self.pending_msg is None or self.remaining_repeats <= 0:

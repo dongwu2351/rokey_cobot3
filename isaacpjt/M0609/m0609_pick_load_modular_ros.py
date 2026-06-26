@@ -2,6 +2,15 @@ from isaacsim import SimulationApp
 
 simulation_app = SimulationApp({"headless": False})
 
+try:
+    from isaacsim.core.utils.extensions import enable_extension
+
+    enable_extension("isaacsim.ros2.bridge")
+    simulation_app.update()
+    print("[ROS2 BRIDGE] isaacsim.ros2.bridge enabled")
+except Exception as exc:
+    print(f"[ROS2 BRIDGE WARN] failed to enable isaacsim.ros2.bridge: {exc}")
+
 """M0609 coordinate-only pick/load for Isaac Sim 5.1.0.
 
 This script does NOT spawn an asset and does NOT search for a prim.
@@ -200,6 +209,7 @@ if ARM_JOINT_COMMAND_UNIT not in ("deg", "degree", "degrees", "rad", "radian", "
     raise RuntimeError("ARM_JOINT_COMMAND_UNIT must be 'deg' or 'rad'")
 ARM_JOINT_COMMAND_STEPS = int(os.environ.get("ARM_JOINT_COMMAND_STEPS", "60"))
 ARM_JOINT_COMMAND_STEP_RENDER = os.environ.get("ARM_JOINT_COMMAND_STEP_RENDER", "1").lower() in ("1", "true", "yes", "on")
+ARM_JOINT_POSITION_READ_RETRIES = int(os.environ.get("ARM_JOINT_POSITION_READ_RETRIES", "5"))
 ARM_JOINT_NAMES_ENV = [
     item.strip()
     for item in os.environ.get("ARM_JOINT_NAMES", "").split(",")
@@ -390,8 +400,81 @@ def get_arm_joint_indices(robot):
     return indices[:6]
 
 
+def _coerce_robot_joint_positions(raw, expected_count=0, source="joint positions"):
+    if raw is None:
+        return None
+    arr = np.asarray(raw, dtype=float)
+    if arr.ndim == 0:
+        raise RuntimeError(f"{source} returned a scalar; expected a joint position vector")
+    arr = arr.reshape(-1)
+    if arr.size == 0:
+        return None
+    if expected_count and arr.size < expected_count:
+        raise RuntimeError(
+            f"{source} returned {arr.size} values, but robot.dof_names has "
+            f"{expected_count} entries"
+        )
+    if not np.all(np.isfinite(arr)):
+        raise RuntimeError(f"{source} returned non-finite values: {arr}")
+    return arr
+
+
+def _read_robot_joint_positions(robot, world=None, retries=0, label="joint positions"):
+    """Read articulation joint positions with Isaac timing/fallback handling."""
+    dof_names = _get_robot_dof_names(robot)
+    expected_count = len(dof_names)
+    attempts = max(0, int(retries)) + 1
+    last_error = None
+
+    for attempt in range(attempts):
+        getter = getattr(robot, "get_joint_positions", None)
+        if callable(getter):
+            try:
+                positions = _coerce_robot_joint_positions(
+                    getter(),
+                    expected_count=expected_count,
+                    source="robot.get_joint_positions()",
+                )
+                if positions is not None:
+                    return positions
+            except Exception as exc:
+                last_error = str(exc)
+
+        state_getter = getattr(robot, "get_joints_state", None)
+        if callable(state_getter):
+            try:
+                state = state_getter()
+                raw_positions = (
+                    state.get("positions")
+                    if isinstance(state, dict)
+                    else getattr(state, "positions", None)
+                )
+                positions = _coerce_robot_joint_positions(
+                    raw_positions,
+                    expected_count=expected_count,
+                    source="robot.get_joints_state().positions",
+                )
+                if positions is not None:
+                    return positions
+            except Exception as exc:
+                last_error = str(exc)
+
+        if world is not None and attempt < attempts - 1:
+            try:
+                world.step(render=ARM_JOINT_COMMAND_STEP_RENDER)
+            except Exception as exc:
+                last_error = f"world.step while reading joints failed: {exc}"
+
+    detail = f" Last error: {last_error}" if last_error else ""
+    raise RuntimeError(
+        f"Could not read robot joint positions for {label}; "
+        "the articulation may not be initialized or the Isaac world may not be playing."
+        f"{detail}"
+    )
+
+
 def get_arm_joint_status(robot) -> dict:
-    current = np.array(robot.get_joint_positions(), dtype=float)
+    current = _read_robot_joint_positions(robot, label="joint status")
     dof_names = _get_robot_dof_names(robot)
     arm_indices = get_arm_joint_indices(robot)
     arm_rad = current[arm_indices]
@@ -493,7 +576,12 @@ def parse_arm_joint_command_payload(payload: dict) -> dict:
 def apply_arm_joint_command(robot, world, payload: dict) -> dict:
     """Apply one/all M0609 arm joint command while preserving gripper DOFs."""
     command = parse_arm_joint_command_payload(payload)
-    current = np.array(robot.get_joint_positions(), dtype=float)
+    current = _read_robot_joint_positions(
+        robot,
+        world=world,
+        retries=ARM_JOINT_POSITION_READ_RETRIES,
+        label="before joint command",
+    )
     target = current.copy()
     dof_names = _get_robot_dof_names(robot)
     arm_indices = get_arm_joint_indices(robot)
@@ -529,7 +617,12 @@ def apply_arm_joint_command(robot, world, payload: dict) -> dict:
         robot.set_joint_positions(q)
         world.step(render=ARM_JOINT_COMMAND_STEP_RENDER)
 
-    final_q = np.array(robot.get_joint_positions(), dtype=float)
+    final_q = _read_robot_joint_positions(
+        robot,
+        world=world,
+        retries=ARM_JOINT_POSITION_READ_RETRIES,
+        label="after joint command",
+    )
     return {
         "mode": command.get("mode", "joint_control"),
         "selected_arm_joints": selected,
@@ -1323,7 +1416,12 @@ def main():
                 continue
 
             event = controller.get_current_event()
-            current_joints = np.array(robot.get_joint_positions(), dtype=float)
+            current_joints = _read_robot_joint_positions(
+                robot,
+                world=my_world,
+                retries=1,
+                label="coord controller step",
+            )
 
             if SEPARATE_DESCENT_AND_GRIP and event == 2 and not pick_settle_done:
                 if pick_settle_started_at is None:

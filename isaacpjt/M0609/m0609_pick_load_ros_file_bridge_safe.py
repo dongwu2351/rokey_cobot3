@@ -66,8 +66,28 @@ class M0609PickLoadFileBridge(Node):
             raise ValueError("command JSON must be an object")
         payload.setdefault("asset", payload.get("asset_name", "Box"))
         payload.setdefault("id", str(int(time.time() * 1000)))
-        self._validate_vector(payload, ("start", "start_position", "pick", "pick_position"), "start")
-        self._validate_vector(payload, ("end", "goal", "goal_position", "place", "place_position"), "end")
+        mode = str(payload.get("mode") or "coord_only").strip().lower()
+        non_pick_modes = {
+            "joint_control",
+            "joint",
+            "joints",
+            "set_joint",
+            "set_joints",
+            "arm_joint",
+            "arm_joints",
+            "arm_joint_control",
+            "joint_only",
+            "get_joints",
+            "query_joints",
+            "read_joints",
+            "joint_status",
+            "gripper_only",
+            "set_gripper",
+            "gripper",
+        }
+        if mode not in non_pick_modes:
+            self._validate_vector(payload, ("start", "start_position", "pick", "pick_position"), "start")
+            self._validate_vector(payload, ("end", "goal", "goal_position", "place", "place_position"), "end")
         payload["bridge_received_time"] = time.time()
         return payload
 
@@ -89,7 +109,10 @@ class M0609PickLoadFileBridge(Node):
                         tmp_path.unlink()
                 except Exception:
                     pass
-            self.get_logger().info(f"wrote command id={payload.get('id')} asset={payload.get('asset')}")
+            self.get_logger().info(
+                f"wrote command id={payload.get('id')} "
+                f"mode={payload.get('mode', 'coord_only')} asset={payload.get('asset')}"
+            )
         except Exception as exc:
             self.get_logger().error(f"invalid pick/load command: {exc}; raw={msg.data!r}")
             error = String()

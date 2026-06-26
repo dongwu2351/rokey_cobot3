@@ -3,9 +3,47 @@ set -eo pipefail
 
 export ROS_DISTRO=${ROS_DISTRO:-humble}
 export ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-0}
+export ROS_LOCALHOST_ONLY=${ROS_LOCALHOST_ONLY:-0}
+export RMW_IMPLEMENTATION=${RMW_IMPLEMENTATION:-rmw_fastrtps_cpp}
 
-# Isaac Sim path
-export ISAACSIM_PATH=${ISAACSIM_PATH:-/home/rokey/dev_ws/isaac_sim/isaacsim/_build/linux-x86_64/release}
+FASTDDS_PROFILE_CANDIDATE="$HOME/IsaacSim-ros_workspaces/humble_ws/fastdds.xml"
+if [[ "${RMW_IMPLEMENTATION}" == "rmw_fastrtps_cpp" \
+  && -z "${FASTRTPS_DEFAULT_PROFILES_FILE:-}" \
+  && -f "$FASTDDS_PROFILE_CANDIDATE" ]]; then
+  export FASTRTPS_DEFAULT_PROFILES_FILE="$FASTDDS_PROFILE_CANDIDATE"
+fi
+
+# Isaac Sim path. Keep an explicit ISAACSIM_PATH if the user supplied one,
+# otherwise resolve common local install locations for this workstation.
+if [[ -n "${ISAACSIM_PATH:-}" ]]; then
+  if [[ ! -x "${ISAACSIM_PATH}/python.sh" ]]; then
+    echo "[WARN] ISAACSIM_PATH was set but python.sh was not found: ${ISAACSIM_PATH}/python.sh"
+    unset ISAACSIM_PATH
+  fi
+fi
+
+if [[ -z "${ISAACSIM_PATH:-}" ]]; then
+  ISAACSIM_CANDIDATES=(
+    "$HOME/dev_ws/isaac_sim/isaacsim"
+    "$HOME/Downloads/isaac-sim-standalone-5.1.0-linux-x86_64"
+    "$HOME/Downloads/isaac-sim-standalone-5.1 (1).0-linux-x86_64"
+    "/home/rokey/dev_ws/isaac_sim/isaacsim/_build/linux-x86_64/release"
+  )
+  for candidate in "${ISAACSIM_CANDIDATES[@]}"; do
+    if [[ -x "$candidate/python.sh" ]]; then
+      export ISAACSIM_PATH="$candidate"
+      break
+    fi
+  done
+fi
+
+if [[ -z "${ISAACSIM_PATH:-}" ]]; then
+  echo "[ERROR] Isaac Sim python.sh not found. Checked:"
+  printf '  - %s/python.sh\n' "${ISAACSIM_CANDIDATES[@]}"
+  echo "Set ISAACSIM_PATH explicitly, for example:"
+  echo '  ISAACSIM_PATH="$HOME/dev_ws/isaac_sim/isaacsim" ./run_m0609_pick_load_ros.sh'
+  exit 1
+fi
 
 # -----------------------------------------------------------------------------
 # Scene path resolver
@@ -130,6 +168,13 @@ echo "[ENV] COORD_INPUT_IS_BOTTOM=${COORD_INPUT_IS_BOTTOM}"
 echo "[ENV] COORD_ONLY_CLOSED_JOINT=${COORD_ONLY_CLOSED_JOINT}"
 echo "[ENV] SYNC_MOTION_POLICY_BASE_TO_WORLD=${SYNC_MOTION_POLICY_BASE_TO_WORLD}"
 echo "[ENV] SYNC_MOTION_POLICY_BASE_EVERY_STEP=${SYNC_MOTION_POLICY_BASE_EVERY_STEP}"
+echo "[ENV] ISAACSIM_PATH=${ISAACSIM_PATH}"
+echo "[ENV] ROS_DOMAIN_ID=${ROS_DOMAIN_ID}"
+echo "[ENV] ROS_LOCALHOST_ONLY=${ROS_LOCALHOST_ONLY}"
+echo "[ENV] RMW_IMPLEMENTATION=${RMW_IMPLEMENTATION}"
+echo "[ENV] FASTRTPS_DEFAULT_PROFILES_FILE=${FASTRTPS_DEFAULT_PROFILES_FILE:-}"
 echo "[ISAAC] launching coordinate-only pick/load with WORLD coordinate passthrough + world-base motion sync"
 
-"$ISAACSIM_PATH/python.sh" m0609_pick_load_modular_ros.py
+"$ISAACSIM_PATH/python.sh" \
+  m0609_pick_load_modular_ros.py \
+  --/isaac/startup/ros_bridge_extension=isaacsim.ros2.bridge

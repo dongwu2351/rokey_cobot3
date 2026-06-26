@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from typing import Sequence
 
 import rclpy
+from rclpy.utilities import remove_ros_args
 
 from M0609.robot_arm import PickLoadClient, PickLoadRequest, PickLoadResult
 from navigation import AmrGoal, AmrNavigationResult, AmrNavigator
@@ -80,9 +81,11 @@ def run_task(request: TaskRequest) -> bool:
 
     try:
         node.start(request.amr_goal, on_done=on_amr_done)
-        rclpy.spin(node)
+        if rclpy.ok() and not node.result_reported:
+            rclpy.spin(node)
     except KeyboardInterrupt:
-        node.get_logger().warning("main_1 interrupted by user.")
+        if rclpy.ok():
+            node.get_logger().warning("main_1 interrupted by user.")
         node.cleanup()
         finish(False)
     finally:
@@ -99,6 +102,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--goal", nargs=3, type=float, metavar=("X", "Y", "YAW_DEG"))
     parser.add_argument("--align-yaw", type=float, default=None)
     parser.add_argument("--fine-distance", type=float, default=None)
+    parser.add_argument("--goal-frame", default=None)
+    parser.add_argument("--align-frame", default=None)
+    parser.add_argument("--base-frame", default=None)
+    parser.add_argument("--no-odom-yaw-fallback", action="store_true")
+    parser.add_argument("--nav-ready-timeout", type=float, default=None)
     parser.add_argument("--pick", nargs=3, type=float, metavar=("X", "Y", "Z"))
     parser.add_argument("--drop", nargs=3, type=float, metavar=("X", "Y", "Z"))
     parser.add_argument(
@@ -113,7 +121,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--repeat", type=int, default=3)
     parser.add_argument("--period", type=float, default=0.20)
     parser.add_argument("--pick-status-timeout", type=float, default=120.0)
-    return parser.parse_args()
+    return parser.parse_args(remove_ros_args()[1:])
 
 
 def request_from_args(args: argparse.Namespace) -> TaskRequest:
@@ -124,6 +132,16 @@ def request_from_args(args: argparse.Namespace) -> TaskRequest:
         amr_goal.align_yaw_deg = float(args.align_yaw)
     if args.fine_distance is not None:
         amr_goal.fine_distance = float(args.fine_distance)
+    if args.goal_frame is not None:
+        amr_goal.goal_frame = args.goal_frame
+    if args.align_frame is not None:
+        amr_goal.align_frame = args.align_frame
+    if args.base_frame is not None:
+        amr_goal.base_frame = args.base_frame
+    if args.no_odom_yaw_fallback:
+        amr_goal.use_odom_yaw_fallback = False
+    if args.nav_ready_timeout is not None:
+        amr_goal.nav_ready_timeout_sec = float(args.nav_ready_timeout)
 
     pick_start = (
         DEFAULT_PICK_POSITION.copy()

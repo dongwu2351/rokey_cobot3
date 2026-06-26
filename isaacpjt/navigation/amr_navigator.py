@@ -5,16 +5,22 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
+import time
 from typing import Callable
 
 from action_msgs.msg import GoalStatus
-from geometry_msgs.msg import Twist
+from geometry_msgs.msg import PoseWithCovarianceStamped, Twist
+from lifecycle_msgs.srv import GetState
 from nav2_msgs.action import NavigateToPose
 from nav_msgs.msg import Odometry
+import rclpy
 from rclpy.action import ActionClient
 from rclpy.duration import Duration
 from rclpy.node import Node
+from rclpy.parameter import Parameter
+from rclpy.qos import qos_profile_sensor_data
 from rclpy.time import Time
+from sensor_msgs.msg import LaserScan
 from tf2_ros import Buffer, TransformException, TransformListener
 
 
@@ -23,10 +29,24 @@ DEFAULT_GOAL_Y = 4.773
 DEFAULT_GOAL_YAW_DEG = 90.0
 DEFAULT_ALIGN_YAW_DEG = 90.0
 DEFAULT_FINE_DISTANCE = 0.80
+DEFAULT_GOAL_FRAME = "map"
+DEFAULT_ALIGN_FRAME = "map"
+DEFAULT_BASE_FRAME = "base_link"
+DEFAULT_NAV_READY_TIMEOUT_SEC = 15.0
 
 ODOM_TOPIC = "/chassis/odom"
+AMCL_POSE_TOPIC = "/amcl_pose"
+CLOCK_TOPIC = "/clock"
+MAP_TOPIC = "/map"
+FRONT_SCAN_TOPIC = "/front_2d_lidar/scan"
+SCAN_TOPIC = "/scan"
 CMD_VEL_TOPIC = "/cmd_vel"
 NAV_ACTION_NAME = "/navigate_to_pose"
+NAV2_LIFECYCLE_NODES = (
+    "bt_navigator",
+    "planner_server",
+    "controller_server",
+)
 
 MAX_ANGULAR_SPEED = 0.70
 MEDIUM_ANGULAR_SPEED = 0.35
@@ -39,17 +59,23 @@ STALL_PROGRESS_EPSILON = 0.002
 STALL_MIN_DISTANCE = 0.03
 
 CONTROL_PERIOD = 0.05
+TF_LOOKUP_TIMEOUT_SEC = 0.10
 
 
 @dataclass
 class AmrGoal:
-    """Map-frame destination and post-Nav2 alignment settings."""
+    """Nav2 destination and post-goal alignment settings."""
 
     goal_x: float = DEFAULT_GOAL_X
     goal_y: float = DEFAULT_GOAL_Y
     goal_yaw_deg: float = DEFAULT_GOAL_YAW_DEG
     align_yaw_deg: float = DEFAULT_ALIGN_YAW_DEG
     fine_distance: float = DEFAULT_FINE_DISTANCE
+    goal_frame: str = DEFAULT_GOAL_FRAME
+    align_frame: str = DEFAULT_ALIGN_FRAME
+    base_frame: str = DEFAULT_BASE_FRAME
+    use_odom_yaw_fallback: bool = True
+    nav_ready_timeout_sec: float = DEFAULT_NAV_READY_TIMEOUT_SEC
 
 
 @dataclass
@@ -69,18 +95,49 @@ def normalize_angle(angle: float) -> float:
     return math.atan2(math.sin(angle), math.cos(angle))
 
 
+def yaw_from_quaternion(q) -> float:
+    sin_yaw = 2.0 * (q.w * q.z + q.x * q.y)
+    cos_yaw = 1.0 - 2.0 * (q.y * q.y + q.z * q.z)
+    return math.atan2(sin_yaw, cos_yaw)
+
+
+def set_yaw_on_quaternion(q, yaw_rad: float) -> None:
+    q.x = 0.0
+    q.y = 0.0
+    q.z = math.sin(yaw_rad / 2.0)
+    q.w = math.cos(yaw_rad / 2.0)
+
+
 class AmrNavigator(Node):
     """Nav2 goal sender with yaw alignment and odom-based fine approach."""
 
     def __init__(self, node_name: str = "amr_navigator") -> None:
-        super().__init__(node_name)
+        super().__init__(
+            node_name,
+            automatically_declare_parameters_from_overrides=True,
+        )
+        if not self.has_parameter("use_sim_time"):
+            self.declare_parameter("use_sim_time", True)
+        self.set_parameters(
+            [Parameter("use_sim_time", Parameter.Type.BOOL, True)]
+        )
 
         self.nav_client = ActionClient(self, NavigateToPose, NAV_ACTION_NAME)
         self.cmd_vel_pub = self.create_publisher(Twist, CMD_VEL_TOPIC, 10)
+        self.lifecycle_clients = {
+            name: self.create_client(GetState, f"/{name}/get_state")
+            for name in NAV2_LIFECYCLE_NODES
+        }
         self.odom_sub = self.create_subscription(
             Odometry,
             ODOM_TOPIC,
             self.odom_callback,
+            10,
+        )
+        self.amcl_pose_sub = self.create_subscription(
+            PoseWithCovarianceStamped,
+            AMCL_POSE_TOPIC,
+            self.amcl_pose_callback,
             10,
         )
 
@@ -95,10 +152,17 @@ class AmrNavigator(Node):
         self.goal_handle = None
         self.control_timer = None
         self.delay_timer = None
+        self.scan_relay_pub = None
+        self.scan_relay_sub = None
+        self.scan_relay_count = 0
 
         self.target_align_yaw = math.radians(self.goal.align_yaw_deg)
         self.latest_odom_x: float | None = None
         self.latest_odom_y: float | None = None
+        self.latest_odom_yaw: float | None = None
+        self.latest_amcl_x: float | None = None
+        self.latest_amcl_y: float | None = None
+        self.latest_amcl_yaw: float | None = None
         self.approach_start_x: float | None = None
         self.approach_start_y: float | None = None
         self.last_progress_distance = 0.0
@@ -119,14 +183,30 @@ class AmrNavigator(Node):
             "Nav2 move -> first align -> "
             f"{self.goal.fine_distance * 100:.0f}cm approach -> final align"
         )
+        self._maybe_enable_front_scan_relay()
+        self.get_logger().info(
+            "AMR frames: "
+            f"goal={self.goal.goal_frame}, "
+            f"align={self.goal.align_frame}, "
+            f"base={self.goal.base_frame}, "
+            f"odom_yaw_fallback={self.goal.use_odom_yaw_fallback}"
+        )
+        self.get_logger().info(
+            "AMR initial pose publishing disabled; use RViz 2D Pose Estimate."
+        )
         self.get_logger().info(f"waiting for {NAV_ACTION_NAME} server...")
 
         if not self.nav_client.wait_for_server(timeout_sec=10.0):
             self._complete(False, "Nav2 action server was not found.")
             return
 
+        self._maybe_enable_front_scan_relay()
+
+        if not self.wait_for_nav2_ready(self.goal.nav_ready_timeout_sec):
+            return
+
         goal_msg = NavigateToPose.Goal()
-        goal_msg.pose.header.frame_id = "map"
+        goal_msg.pose.header.frame_id = self.goal.goal_frame
         goal_msg.pose.header.stamp = self.get_clock().now().to_msg()
         goal_msg.pose.pose.position.x = float(self.goal.goal_x)
         goal_msg.pose.pose.position.y = float(self.goal.goal_y)
@@ -135,12 +215,12 @@ class AmrNavigator(Node):
         yaw_rad = math.radians(self.goal.goal_yaw_deg)
         goal_msg.pose.pose.orientation.x = 0.0
         goal_msg.pose.pose.orientation.y = 0.0
-        goal_msg.pose.pose.orientation.z = math.sin(yaw_rad / 2.0)
-        goal_msg.pose.pose.orientation.w = math.cos(yaw_rad / 2.0)
+        set_yaw_on_quaternion(goal_msg.pose.pose.orientation, yaw_rad)
 
         self.get_logger().info(
             "\n"
             "========== Nav2 goal ==========\n"
+            f"frame   = {self.goal.goal_frame}\n"
             f"x       = {self.goal.goal_x:.3f}\n"
             f"y       = {self.goal.goal_y:.3f}\n"
             f"yaw deg = {self.goal.goal_yaw_deg:.3f}\n"
@@ -210,22 +290,181 @@ class AmrNavigator(Node):
     def get_current_yaw(self) -> float | None:
         try:
             transform = self.tf_buffer.lookup_transform(
-                "map",
-                "base_link",
+                self.goal.align_frame,
+                self.goal.base_frame,
                 Time(),
-                timeout=Duration(seconds=0.5),
+                timeout=Duration(seconds=TF_LOOKUP_TIMEOUT_SEC),
             )
         except TransformException as error:
+            fallback_yaw, fallback_source = self._get_fallback_yaw()
+            if self.goal.use_odom_yaw_fallback and fallback_yaw is not None:
+                self.get_logger().warning(
+                    f"waiting for {self.goal.align_frame} -> "
+                    f"{self.goal.base_frame} TF: {error}; "
+                    f"using {fallback_source} yaw fallback",
+                    throttle_duration_sec=1.0,
+                )
+                return fallback_yaw
+
+            fallback_note = (
+                f"; no {ODOM_TOPIC} or {AMCL_POSE_TOPIC} yaw fallback received yet"
+                if self.goal.use_odom_yaw_fallback
+                else ""
+            )
             self.get_logger().warning(
-                f"waiting for map -> base_link TF: {error}",
+                f"waiting for {self.goal.align_frame} -> "
+                f"{self.goal.base_frame} TF: {error}{fallback_note}",
                 throttle_duration_sec=1.0,
             )
             return None
 
-        q = transform.transform.rotation
-        sin_yaw = 2.0 * (q.w * q.z + q.x * q.y)
-        cos_yaw = 1.0 - 2.0 * (q.y * q.y + q.z * q.z)
-        return math.atan2(sin_yaw, cos_yaw)
+        return yaw_from_quaternion(transform.transform.rotation)
+
+    def wait_for_nav2_ready(
+        self,
+        timeout_sec: float,
+        require_pose_source: bool = True,
+    ) -> bool:
+        """Wait for Nav2 lifecycle, map/time, and a current pose source."""
+        if timeout_sec <= 0.0:
+            return True
+
+        deadline = time.monotonic() + timeout_sec
+        last_blockers: list[str] = []
+
+        while time.monotonic() < deadline and rclpy.ok():
+            rclpy.spin_once(self, timeout_sec=0.1)
+            blockers = self._nav2_readiness_blockers(
+                require_pose_source=require_pose_source
+            )
+            if not blockers:
+                self.get_logger().info("Nav2 readiness check passed.")
+                return True
+
+            last_blockers = blockers
+            self.get_logger().warning(
+                "waiting for Nav2 readiness: " + "; ".join(blockers),
+                throttle_duration_sec=1.0,
+            )
+
+        details = "; ".join(last_blockers) if last_blockers else "timeout"
+        self._complete(False, f"Nav2 is not ready before sending goal: {details}")
+        return False
+
+    def _nav2_readiness_blockers(
+        self,
+        require_pose_source: bool = True,
+    ) -> list[str]:
+        blockers: list[str] = []
+
+        for topic in (CLOCK_TOPIC, MAP_TOPIC):
+            if not self._topic_has_publisher(topic):
+                blockers.append(f"{topic} has no publisher")
+
+        lifecycle_states = self._get_lifecycle_states()
+        inactive_nodes = [
+            name
+            for name, state in lifecycle_states.items()
+            if state is not None and state != "active"
+        ]
+        missing_lifecycle = [
+            name for name, state in lifecycle_states.items() if state is None
+        ]
+
+        if inactive_nodes:
+            detail = ", ".join(
+                f"{name}={lifecycle_states[name]}" for name in inactive_nodes
+            )
+            blockers.append(f"Nav2 lifecycle inactive ({detail})")
+        if missing_lifecycle:
+            blockers.append(
+                "Nav2 lifecycle state unavailable ("
+                + ", ".join(missing_lifecycle)
+                + ")"
+            )
+
+        if require_pose_source and not self._has_pose_source():
+            blockers.append(
+                f"no {self.goal.align_frame}->{self.goal.base_frame} TF "
+                f"or {AMCL_POSE_TOPIC} or {ODOM_TOPIC} pose yet"
+            )
+
+        return blockers
+
+    def _topic_has_publisher(self, topic_name: str) -> bool:
+        return bool(self.get_publishers_info_by_topic(topic_name))
+
+    def _maybe_enable_front_scan_relay(self) -> None:
+        if self.scan_relay_pub is not None:
+            return
+        if self._topic_has_publisher(SCAN_TOPIC):
+            return
+        if not self._topic_has_publisher(FRONT_SCAN_TOPIC):
+            self.get_logger().warning(
+                f"{SCAN_TOPIC} has no publisher and {FRONT_SCAN_TOPIC} "
+                "is not visible yet; AMCL may not localize.",
+                throttle_duration_sec=5.0,
+            )
+            return
+
+        self.scan_relay_pub = self.create_publisher(
+            LaserScan,
+            SCAN_TOPIC,
+            qos_profile_sensor_data,
+        )
+        self.scan_relay_sub = self.create_subscription(
+            LaserScan,
+            FRONT_SCAN_TOPIC,
+            self.scan_relay_callback,
+            qos_profile_sensor_data,
+        )
+        self.get_logger().info(
+            f"enabled fallback LaserScan relay: {FRONT_SCAN_TOPIC} -> {SCAN_TOPIC}"
+        )
+
+    def scan_relay_callback(self, msg: LaserScan) -> None:
+        if self.scan_relay_pub is None:
+            return
+
+        self.scan_relay_pub.publish(msg)
+        self.scan_relay_count += 1
+        if self.scan_relay_count == 1:
+            self.get_logger().info(
+                f"relaying LaserScan for AMCL: {FRONT_SCAN_TOPIC} -> {SCAN_TOPIC}"
+            )
+
+    def _get_lifecycle_states(self) -> dict[str, str | None]:
+        states: dict[str, str | None] = {}
+
+        for name, client in self.lifecycle_clients.items():
+            if not client.wait_for_service(timeout_sec=0.05):
+                states[name] = None
+                continue
+
+            future = client.call_async(GetState.Request())
+            rclpy.spin_until_future_complete(self, future, timeout_sec=0.2)
+            if future.done() and future.result() is not None:
+                states[name] = future.result().current_state.label
+            else:
+                states[name] = None
+
+        return states
+
+    def _has_pose_source(self) -> bool:
+        if self._get_fallback_yaw()[0] is not None and self._get_fallback_position():
+            return True
+
+        try:
+            self.tf_buffer.lookup_transform(
+                self.goal.align_frame,
+                self.goal.base_frame,
+                Time(),
+                timeout=Duration(seconds=0.01),
+            )
+        except TransformException:
+            return False
+
+        return True
 
     def align_robot(self, final_alignment: bool) -> None:
         current_yaw = self.get_current_yaw()
@@ -272,6 +511,31 @@ class AmrNavigator(Node):
     def odom_callback(self, msg: Odometry) -> None:
         self.latest_odom_x = msg.pose.pose.position.x
         self.latest_odom_y = msg.pose.pose.position.y
+        self.latest_odom_yaw = yaw_from_quaternion(msg.pose.pose.orientation)
+
+    def amcl_pose_callback(self, msg: PoseWithCovarianceStamped) -> None:
+        self.latest_amcl_x = msg.pose.pose.position.x
+        self.latest_amcl_y = msg.pose.pose.position.y
+        self.latest_amcl_yaw = yaw_from_quaternion(msg.pose.pose.orientation)
+
+    def _get_fallback_yaw(self) -> tuple[float | None, str | None]:
+        if not self.goal.use_odom_yaw_fallback:
+            return None, None
+
+        if self.goal.align_frame == "map" and self.latest_amcl_yaw is not None:
+            return self.latest_amcl_yaw, AMCL_POSE_TOPIC
+        if self.latest_odom_yaw is not None:
+            return self.latest_odom_yaw, ODOM_TOPIC
+        if self.latest_amcl_yaw is not None:
+            return self.latest_amcl_yaw, AMCL_POSE_TOPIC
+        return None, None
+
+    def _get_fallback_position(self) -> tuple[float, float] | None:
+        if self.latest_odom_x is not None and self.latest_odom_y is not None:
+            return self.latest_odom_x, self.latest_odom_y
+        if self.latest_amcl_x is not None and self.latest_amcl_y is not None:
+            return self.latest_amcl_x, self.latest_amcl_y
+        return None
 
     def start_approach_once(self) -> None:
         if self.state != "WAITING_BEFORE_APPROACH":
@@ -279,13 +543,16 @@ class AmrNavigator(Node):
 
         self._cancel_delay_timer()
 
-        if self.latest_odom_x is None or self.latest_odom_y is None:
-            self.get_logger().warning(f"waiting for {ODOM_TOPIC} data...")
+        position = self._get_fallback_position()
+        if position is None:
+            self.get_logger().warning(
+                f"waiting for {ODOM_TOPIC} or {AMCL_POSE_TOPIC} position data..."
+            )
             self.delay_timer = self.create_timer(0.5, self.start_approach_once)
             return
 
-        self.approach_start_x = self.latest_odom_x
-        self.approach_start_y = self.latest_odom_y
+        self.approach_start_x = position[0]
+        self.approach_start_y = position[1]
         self.last_progress_distance = 0.0
         self.last_progress_time_ns = self.get_clock().now().nanoseconds
         self.state = "APPROACHING"
@@ -296,17 +563,17 @@ class AmrNavigator(Node):
         self._restart_control_timer()
 
     def approach_robot(self) -> None:
+        position = self._get_fallback_position()
         if (
-            self.latest_odom_x is None
-            or self.latest_odom_y is None
+            position is None
             or self.approach_start_x is None
             or self.approach_start_y is None
         ):
             return
 
         moved_distance = math.hypot(
-            self.latest_odom_x - self.approach_start_x,
-            self.latest_odom_y - self.approach_start_y,
+            position[0] - self.approach_start_x,
+            position[1] - self.approach_start_y,
         )
         now_ns = self.get_clock().now().nanoseconds
 
@@ -366,9 +633,15 @@ class AmrNavigator(Node):
             self.align_robot(final_alignment=True)
 
     def stop_robot(self) -> None:
+        if not rclpy.ok():
+            return
+
         stop = Twist()
         for _ in range(20):
-            self.cmd_vel_pub.publish(stop)
+            try:
+                self.cmd_vel_pub.publish(stop)
+            except Exception:
+                return
 
     def cleanup(self) -> None:
         self.stop_robot()
