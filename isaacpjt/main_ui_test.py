@@ -1,0 +1,879 @@
+#!/usr/bin/env python3
+"""Run AMR route plans from Streamlit order UI requests.
+
+The Streamlit UI writes /tmp/mobile_manipulator_order.json when the user
+presses the final order button. This runner watches that file and also accepts
+the same payload on /order_request. Orders may contain route_plan.steps, where
+move steps are executed through AmrNavigator and pick steps are simulated as a
+status transition for this UI test phase.
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections import deque
+from datetime import datetime
+import json
+import os
+from pathlib import Path
+from typing import Any
+
+import rclpy
+from rclpy.utilities import remove_ros_args
+from std_msgs.msg import String
+
+from navigation import AmrGoal, AmrNavigationResult, AmrNavigator
+
+
+DEFAULT_ORDER_FILE = Path("/tmp/mobile_manipulator_order.json")
+DEFAULT_STATUS_FILE = Path("/tmp/mobile_manipulator_order_status.json")
+DEFAULT_VISION_REQUEST_FILE = Path("/tmp/mobile_manipulator_vision_request.json")
+DEFAULT_ORDER_TOPIC = "/order_request"
+DEFAULT_VISION_REQUEST_TOPIC = "/vision_request"
+DEFAULT_PICK_DELAY_SEC = 1.0
+RETURN_HOME_COMMAND = "return_home"
+MANUAL_MOVE_COMMAND = "manual_move"
+HOME_STATION_IDS = {"home", "initial_position"}
+
+
+NAV_STATE_TO_UI_STATE = {
+    "NAVIGATING": ("navigating", "AMR이 상품 위치로 이동 중입니다."),
+    "WAITING_BEFORE_ALIGN": ("docking", "AMR이 목표 지점에서 정렬을 준비 중입니다."),
+    "ALIGNING_FIRST": ("docking", "AMR이 목표 지점에서 정렬 중입니다."),
+    "WAITING_BEFORE_APPROACH": ("docking", "AMR이 미세 접근을 준비 중입니다."),
+    "APPROACHING": ("docking", "AMR이 상품 위치로 미세 접근 중입니다."),
+    "WAITING_BEFORE_FINAL_ALIGN": ("docking", "AMR이 최종 정렬을 준비 중입니다."),
+    "ALIGNING_FINAL": ("docking", "AMR이 최종 정렬 중입니다."),
+}
+
+
+def atomic_write_json(path: Path, data: dict[str, Any]) -> None:
+    temp_path = path.with_name(
+        f".{path.name}.{os.getpid()}.{datetime.now().timestamp():.6f}.tmp"
+    )
+    with temp_path.open("w", encoding="utf-8") as file:
+        json.dump(data, file, ensure_ascii=False, indent=2)
+        file.flush()
+        os.fsync(file.fileno())
+    os.replace(temp_path, path)
+
+
+def read_json_file(path: Path) -> dict[str, Any] | None:
+    if not path.exists():
+        return None
+
+    try:
+        with path.open("r", encoding="utf-8") as file:
+            data = json.load(file)
+    except (OSError, json.JSONDecodeError):
+        return None
+
+    return data if isinstance(data, dict) else None
+
+
+def _float_from_dict(data: dict[str, Any], key: str, label: str) -> float:
+    if key not in data:
+        raise ValueError(f"{label} is missing required key: {key}")
+    return float(data[key])
+
+
+def build_amr_goal_from_goal_data(
+    goal_data: dict[str, Any],
+    label: str,
+) -> AmrGoal:
+    yaw_deg = float(goal_data.get("yaw_deg", goal_data.get("yaw", 0.0)))
+    goal = AmrGoal(
+        goal_x=_float_from_dict(goal_data, "x", label),
+        goal_y=_float_from_dict(goal_data, "y", label),
+        goal_yaw_deg=yaw_deg,
+        align_yaw_deg=float(goal_data.get("align_yaw_deg", yaw_deg)),
+    )
+
+    if "fine_distance_m" in goal_data:
+        goal.fine_distance = float(goal_data["fine_distance_m"])
+    elif "fine_distance" in goal_data:
+        goal.fine_distance = float(goal_data["fine_distance"])
+
+    if "goal_frame" in goal_data:
+        goal.goal_frame = str(goal_data["goal_frame"])
+    if "align_frame" in goal_data:
+        goal.align_frame = str(goal_data["align_frame"])
+    if "base_frame" in goal_data:
+        goal.base_frame = str(goal_data["base_frame"])
+    if "nav_ready_timeout_sec" in goal_data:
+        goal.nav_ready_timeout_sec = float(goal_data["nav_ready_timeout_sec"])
+
+    return goal
+
+
+def build_amr_goal_from_step(step: dict[str, Any]) -> AmrGoal:
+    goal_data = step.get("goal")
+    if not isinstance(goal_data, dict):
+        raise ValueError(f"{step_label(step)} move step must contain goal")
+    return build_amr_goal_from_goal_data(goal_data, step_label(step))
+
+
+def build_amr_goal_from_order(order: dict[str, Any]) -> AmrGoal:
+    for step in route_steps_from_order(order):
+        if step.get("type") == "move":
+            return build_amr_goal_from_step(step)
+
+    raise ValueError("order route_plan has no move step")
+
+
+def is_return_home_order(order: dict[str, Any]) -> bool:
+    command = str(order.get("command", "")).strip()
+    return command == RETURN_HOME_COMMAND
+
+
+def is_manual_move_order(order: dict[str, Any]) -> bool:
+    command = str(order.get("command", "")).strip()
+    return command == MANUAL_MOVE_COMMAND
+
+
+def should_cancel_previous_orders(order: dict[str, Any]) -> bool:
+    task = order.get("task")
+    task_cancel = isinstance(task, dict) and bool(task.get("cancel_previous"))
+    return bool(order.get("cancel_previous")) or task_cancel or is_return_home_order(order)
+
+
+def is_home_step(step: dict[str, Any]) -> bool:
+    station_id = str(step.get("station_id", "")).strip()
+    role = str(step.get("role", "")).strip()
+    return station_id in HOME_STATION_IDS or role == "return_home"
+
+
+def is_object_approach_step(step: dict[str, Any]) -> bool:
+    return str(step.get("role", "")).strip() == "object_approach"
+
+
+def route_steps_from_order(order: dict[str, Any]) -> list[dict[str, Any]]:
+    task = order.get("task")
+    if not isinstance(task, dict):
+        raise ValueError("order.task must be an object")
+
+    route_plan = task.get("route_plan")
+    if isinstance(route_plan, dict):
+        steps = route_plan.get("steps")
+        if isinstance(steps, list) and steps:
+            normalized_steps = []
+            for index, step in enumerate(steps):
+                if not isinstance(step, dict):
+                    raise ValueError(f"route step {index + 1} must be an object")
+                normalized_steps.append(dict(step))
+            validate_route_steps(normalized_steps)
+            return normalized_steps
+
+    nav_goal = task.get("nav_goal")
+    if isinstance(nav_goal, dict):
+        legacy_step = {
+            "type": "move",
+            "step_id": "legacy_move",
+            "goal": nav_goal,
+        }
+        validate_route_steps([legacy_step])
+        return [legacy_step]
+
+    raise ValueError("order.task.route_plan.steps or order.task.nav_goal is required")
+
+
+def validate_route_steps(steps: list[dict[str, Any]]) -> None:
+    for index, step in enumerate(steps):
+        step_type = str(step.get("type", "")).strip()
+
+        if step_type == "move":
+            build_amr_goal_from_step(step)
+            continue
+
+        if step_type == "pick":
+            product_id = str(step.get("product_id", "")).strip()
+            object_id = str(step.get("object_id", "")).strip()
+            if not product_id and not object_id:
+                raise ValueError(
+                    f"pick step {index + 1} is missing product_id or object_id"
+                )
+            continue
+
+        raise ValueError(f"unsupported route step type at {index + 1}: {step_type}")
+
+
+def order_id(order: dict[str, Any]) -> str:
+    value = str(order.get("order_id", "")).strip()
+    if not value:
+        raise ValueError("order_id is required")
+    return value
+
+
+def order_product_name(order: dict[str, Any]) -> str:
+    if is_return_home_order(order):
+        return "초기 위치 복귀"
+
+    if is_manual_move_order(order):
+        return "직접 입력 위치"
+
+    items = order.get("items")
+    if isinstance(items, list) and items:
+        first_item = items[0]
+        if isinstance(first_item, dict):
+            first_name = str(
+                first_item.get("product_name")
+                or first_item.get("product_id")
+                or "product"
+            )
+            if len(items) > 1:
+                return f"{first_name} 외 {len(items) - 1}개"
+            return first_name
+    return "product"
+
+
+def order_quantity(order: dict[str, Any]) -> int:
+    quantity = order.get("total_quantity")
+    if quantity is not None:
+        return int(quantity)
+
+    items = order.get("items")
+    if isinstance(items, list):
+        total = 0
+        for item in items:
+            if isinstance(item, dict):
+                total += int(item.get("quantity", 0))
+        if total > 0:
+            return total
+
+    return 1
+
+
+def step_label(step: dict[str, Any]) -> str:
+    if is_object_approach_step(step):
+        return str(
+            step.get("product_name")
+            or step.get("object_id")
+            or step.get("station_name")
+            or step.get("station_id")
+        )
+
+    if step.get("station_id"):
+        return str(step.get("station_name") or step.get("station_id"))
+
+    return str(
+        step.get("product_name")
+        or step.get("product_id")
+        or step.get("step_id")
+        or "route step"
+    )
+
+
+def status_step_summary(
+    step: dict[str, Any],
+    index: int,
+    total: int,
+) -> dict[str, Any]:
+    return {
+        "index": index + 1,
+        "total": total,
+        "type": step.get("type"),
+        "step_id": step.get("step_id"),
+        "product_id": step.get("product_id"),
+        "object_id": step.get("object_id"),
+        "station_id": step.get("station_id"),
+        "vision_text": step.get("vision_text"),
+        "label": step_label(step),
+    }
+
+
+def goal_to_status(goal: AmrGoal) -> dict[str, Any]:
+    return {
+        "x": goal.goal_x,
+        "y": goal.goal_y,
+        "yaw_deg": goal.goal_yaw_deg,
+        "align_yaw_deg": goal.align_yaw_deg,
+        "fine_distance_m": goal.fine_distance,
+        "goal_frame": goal.goal_frame,
+        "align_frame": goal.align_frame,
+        "base_frame": goal.base_frame,
+    }
+
+
+class UiOrderNavigator(AmrNavigator):
+    """AMR navigator that consumes Streamlit route-plan order payloads."""
+
+    def __init__(
+        self,
+        order_topic: str,
+        order_file: Path,
+        status_file: Path,
+        vision_request_file: Path,
+        poll_order_file: bool,
+        pick_delay_sec: float,
+        vision_request_topic: str,
+    ) -> None:
+        super().__init__(node_name="main_ui_test")
+
+        self.order_file = order_file
+        self.status_file = status_file
+        self.vision_request_file = vision_request_file
+        self.poll_order_file_enabled = poll_order_file
+        self.pick_delay_sec = max(0.1, float(pick_delay_sec))
+        self.pending_orders: deque[dict[str, Any]] = deque()
+        self.seen_order_ids: set[str] = set()
+        self.active_order: dict[str, Any] | None = None
+        self.active_order_id: str | None = None
+        self.active_steps: list[dict[str, Any]] = []
+        self.active_step: dict[str, Any] | None = None
+        self.active_step_index = 0
+        self.last_polled_modified_ns: int | None = None
+        self.last_ui_state: str | None = None
+        self.completed_orders = 0
+        self.pick_timer = None
+
+        self.order_sub = self.create_subscription(
+            String,
+            order_topic,
+            self._order_topic_callback,
+            10,
+        )
+        self.vision_request_pub = self.create_publisher(
+            String,
+            vision_request_topic,
+            10,
+        )
+        self.status_timer = self.create_timer(0.5, self._mirror_navigation_status)
+
+        self.get_logger().info(f"listening for UI orders on {order_topic}")
+        if self.poll_order_file_enabled:
+            self.get_logger().info(f"watching UI order file: {self.order_file}")
+        self.get_logger().info(f"writing UI status file: {self.status_file}")
+        self.get_logger().info(
+            f"writing vision request file: {self.vision_request_file}"
+        )
+        self.get_logger().info(
+            f"publishing vision requests on {vision_request_topic}"
+        )
+
+    def ignore_current_order_file(self) -> None:
+        try:
+            self.last_polled_modified_ns = self.order_file.stat().st_mtime_ns
+        except OSError:
+            self.last_polled_modified_ns = None
+
+    def poll_order_file(self) -> None:
+        if not self.poll_order_file_enabled:
+            return
+
+        try:
+            modified_ns = self.order_file.stat().st_mtime_ns
+        except OSError:
+            return
+
+        if self.last_polled_modified_ns == modified_ns:
+            return
+
+        self.last_polled_modified_ns = modified_ns
+        order = read_json_file(self.order_file)
+        if order is None:
+            self.get_logger().warning(f"failed to read order file: {self.order_file}")
+            return
+
+        self.queue_order(order, source=str(self.order_file))
+
+    def _order_topic_callback(self, msg: String) -> None:
+        try:
+            order = json.loads(msg.data)
+        except json.JSONDecodeError as error:
+            self.get_logger().warning(f"failed to parse UI order JSON: {error}")
+            return
+
+        if not isinstance(order, dict):
+            self.get_logger().warning("UI order topic payload must be a JSON object")
+            return
+
+        self.queue_order(order, source="topic")
+
+    def queue_order(self, order: dict[str, Any], source: str) -> None:
+        try:
+            current_order_id = order_id(order)
+            route_steps_from_order(order)
+        except (TypeError, ValueError) as error:
+            self.get_logger().error(f"invalid UI order from {source}: {error}")
+            self._write_order_status(
+                order,
+                state="error",
+                message=f"Invalid order payload: {error}",
+            )
+            return
+
+        if current_order_id in self.seen_order_ids:
+            return
+
+        if should_cancel_previous_orders(order):
+            self._forget_existing_orders(current_order_id)
+
+        self.seen_order_ids.add(current_order_id)
+        self.pending_orders.append(order)
+        message = (
+            "기존 이동 명령을 정리하고 초기 위치 복귀 명령을 접수했습니다."
+            if is_return_home_order(order)
+            else f"주문을 접수했습니다: {order_product_name(order)}"
+        )
+        self._write_order_status(
+            order,
+            state="accepted",
+            message=message,
+        )
+        self.get_logger().info(
+            f"queued UI order from {source}: order_id={current_order_id}, "
+            f"items={order_product_name(order)}"
+        )
+
+    def _forget_existing_orders(self, next_order_id: str) -> None:
+        pending_count = len(self.pending_orders)
+        had_active_order = self.active_order is not None
+        self.pending_orders.clear()
+        self.cancel_current_goal()
+        self._reset_active_order()
+        self.get_logger().warning(
+            "cleared UI movement commands before starting "
+            f"{next_order_id}: pending={pending_count}, active={had_active_order}"
+        )
+
+    def start_next_order_if_idle(self) -> None:
+        if self.active_order is not None or not self.pending_orders:
+            return
+
+        order = self.pending_orders.popleft()
+        self.active_order = order
+        self.active_order_id = order_id(order)
+        self.active_steps = route_steps_from_order(order)
+        self.active_step_index = 0
+        self.active_step = None
+        self.last_ui_state = None
+
+        self.get_logger().info(
+            f"starting UI route plan: order_id={self.active_order_id}, "
+            f"steps={len(self.active_steps)}"
+        )
+        self._start_next_route_step()
+
+    def _start_next_route_step(self) -> None:
+        if self.active_order is None:
+            return
+
+        if self.active_step_index >= len(self.active_steps):
+            self._finish_active_order()
+            return
+
+        step = self.active_steps[self.active_step_index]
+        step_type = str(step.get("type", "")).strip()
+        self.active_step = step
+        self.last_ui_state = None
+
+        if step_type == "move":
+            self._start_move_step(step)
+            return
+
+        if step_type == "pick":
+            self._start_pick_step(step)
+            return
+
+        self._fail_active_order(f"Unsupported route step type: {step_type}")
+
+    def _start_move_step(self, step: dict[str, Any]) -> None:
+        if self.active_order is None:
+            return
+
+        try:
+            goal = build_amr_goal_from_step(step)
+        except ValueError as error:
+            self._fail_active_order(str(error))
+            return
+
+        if is_home_step(step):
+            status_state = "returning_home"
+            message = (
+                f"{step_label(step)}로 복귀합니다. "
+                f"x={goal.goal_x:.3f}, y={goal.goal_y:.3f}, "
+                f"yaw={goal.goal_yaw_deg:.1f}"
+            )
+        elif is_object_approach_step(step):
+            status_state = "navigating"
+            message = (
+                f"{step_label(step)} 접근 위치로 이동합니다. "
+                f"x={goal.goal_x:.3f}, y={goal.goal_y:.3f}, "
+                f"yaw={goal.goal_yaw_deg:.1f}"
+            )
+        else:
+            status_state = "delivering" if step.get("station_id") else "navigating"
+            message = (
+                f"{step_label(step)}로 이동합니다. "
+                f"x={goal.goal_x:.3f}, y={goal.goal_y:.3f}, "
+                f"yaw={goal.goal_yaw_deg:.1f}"
+            )
+
+        self._write_order_status(
+            self.active_order,
+            state=status_state,
+            message=message,
+            product_name=step_label(step),
+            nav_goal=goal_to_status(goal),
+            nav_state=self.state,
+            route_step=status_step_summary(
+                step,
+                self.active_step_index,
+                len(self.active_steps),
+            ),
+        )
+        self.get_logger().info(message)
+        self.start(goal, on_done=self._on_move_done)
+
+    def _start_pick_step(self, step: dict[str, Any]) -> None:
+        if self.active_order is None:
+            return
+
+        self.state = "PICKING"
+        self._cancel_pick_timer()
+        vision_request = self._publish_vision_request(step)
+        self._write_order_status(
+            self.active_order,
+            state="picking",
+            message=f"{step_label(step)} 인식 text를 vision에 전달했습니다.",
+            product_name=step_label(step),
+            vision_text=step.get("vision_text"),
+            pick_target=step.get("pick_target"),
+            vision_request=vision_request,
+            route_step=status_step_summary(
+                step,
+                self.active_step_index,
+                len(self.active_steps),
+            ),
+        )
+        self.get_logger().info(
+            f"simulating pick step for UI route: {step_label(step)}"
+        )
+        self.pick_timer = self.create_timer(
+            self.pick_delay_sec,
+            self._finish_pick_step,
+        )
+
+    def _publish_vision_request(self, step: dict[str, Any]) -> dict[str, Any] | None:
+        vision_text = str(step.get("vision_text", "")).strip()
+        if not vision_text:
+            return None
+
+        payload = {
+            "order_id": self.active_order_id,
+            "step_id": step.get("step_id"),
+            "product_id": step.get("product_id"),
+            "object_id": step.get("object_id"),
+            "object_name": step_label(step),
+            "vision_text": vision_text,
+            "classes": [vision_text],
+            "pick_target": step.get("pick_target"),
+            "route_step": status_step_summary(
+                step,
+                self.active_step_index,
+                len(self.active_steps),
+            ),
+            "created_at": datetime.now().isoformat(timespec="seconds"),
+        }
+
+        try:
+            atomic_write_json(self.vision_request_file, payload)
+        except OSError as error:
+            self.get_logger().error(f"failed to write vision request file: {error}")
+
+        message = String()
+        message.data = json.dumps(payload, ensure_ascii=False)
+        self.vision_request_pub.publish(message)
+        self.get_logger().info(
+            f"published vision request for {step_label(step)}: {vision_text}"
+        )
+        return payload
+
+    def _finish_pick_step(self) -> None:
+        self._cancel_pick_timer()
+        self.active_step_index += 1
+        self._start_next_route_step()
+
+    def _on_move_done(self, result: AmrNavigationResult) -> None:
+        if self.active_order is None:
+            return
+
+        if not result.success:
+            self._fail_active_order(result.message)
+            return
+
+        self.active_step_index += 1
+        self._start_next_route_step()
+
+    def _mirror_navigation_status(self) -> None:
+        if (
+            self.active_order is None
+            or self.active_step is None
+            or self.active_step.get("type") != "move"
+        ):
+            return
+
+        base_ui_state, message = NAV_STATE_TO_UI_STATE.get(
+            self.state,
+            ("running", f"AMR navigation state: {self.state}"),
+        )
+        if is_home_step(self.active_step):
+            ui_state = "returning_home"
+            message = "AMR이 초기 위치로 복귀 중입니다."
+        elif is_object_approach_step(self.active_step):
+            ui_state = base_ui_state
+        else:
+            ui_state = (
+                "delivering"
+                if self.active_step.get("station_id") and base_ui_state == "navigating"
+                else base_ui_state
+            )
+        state_key = f"{self.active_step_index}:{ui_state}:{self.state}"
+
+        if state_key == self.last_ui_state:
+            return
+
+        self.last_ui_state = state_key
+        self._write_order_status(
+            self.active_order,
+            state=ui_state,
+            message=message,
+            product_name=step_label(self.active_step),
+            nav_state=self.state,
+            route_step=status_step_summary(
+                self.active_step,
+                self.active_step_index,
+                len(self.active_steps),
+            ),
+        )
+
+    def _finish_active_order(self) -> None:
+        if self.active_order is None:
+            return
+
+        message = (
+            "초기 위치 복귀가 완료되었습니다."
+            if is_return_home_order(self.active_order)
+            else (
+                "직접 입력 위치 이동이 완료되었습니다."
+                if is_manual_move_order(self.active_order)
+                else "모든 상품 경로와 집하장소 이동이 완료되었습니다."
+            )
+        )
+        self._write_order_status(
+            self.active_order,
+            state="done",
+            message=message,
+            product_name=order_product_name(self.active_order),
+        )
+        self.completed_orders += 1
+        self._reset_active_order()
+
+    def _fail_active_order(self, message: str) -> None:
+        if self.active_order is not None:
+            self._write_order_status(
+                self.active_order,
+                state="error",
+                message=message,
+                product_name=order_product_name(self.active_order),
+            )
+        self.get_logger().error(message)
+        self.completed_orders += 1
+        self._reset_active_order()
+
+    def _reset_active_order(self) -> None:
+        self._cancel_pick_timer()
+        self.active_order = None
+        self.active_order_id = None
+        self.active_steps = []
+        self.active_step = None
+        self.active_step_index = 0
+        self.last_ui_state = None
+
+    def _write_order_status(
+        self,
+        order: dict[str, Any],
+        state: str,
+        message: str,
+        **extra: Any,
+    ) -> None:
+        try:
+            current_order_id = order_id(order)
+        except ValueError:
+            current_order_id = ""
+
+        product_name = str(extra.pop("product_name", order_product_name(order)))
+        status: dict[str, Any] = {
+            "order_id": current_order_id,
+            "state": state,
+            "product_name": product_name,
+            "quantity": order_quantity(order),
+            "message": message,
+            "updated_at": datetime.now().isoformat(timespec="seconds"),
+        }
+        if order.get("command"):
+            status["command"] = str(order.get("command"))
+        status.update({key: value for key, value in extra.items() if value is not None})
+
+        try:
+            atomic_write_json(self.status_file, status)
+        except OSError as error:
+            self.get_logger().error(f"failed to write UI status file: {error}")
+
+    def _cancel_pick_timer(self) -> None:
+        if self.pick_timer is not None:
+            self.pick_timer.cancel()
+            self.pick_timer = None
+
+    def cleanup(self) -> None:
+        self._cancel_pick_timer()
+        super().cleanup()
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--order-topic",
+        default=os.environ.get("MOBILE_ORDER_TOPIC", DEFAULT_ORDER_TOPIC),
+    )
+    parser.add_argument(
+        "--order-file",
+        type=Path,
+        default=Path(os.environ.get("MOBILE_ORDER_FILE", str(DEFAULT_ORDER_FILE))),
+    )
+    parser.add_argument(
+        "--status-file",
+        type=Path,
+        default=Path(os.environ.get("MOBILE_ORDER_STATUS_FILE", str(DEFAULT_STATUS_FILE))),
+    )
+    parser.add_argument(
+        "--vision-request-file",
+        type=Path,
+        default=Path(
+            os.environ.get(
+                "MOBILE_ORDER_VISION_REQUEST_FILE",
+                str(DEFAULT_VISION_REQUEST_FILE),
+            )
+        ),
+    )
+    parser.add_argument(
+        "--vision-request-topic",
+        default=os.environ.get(
+            "MOBILE_ORDER_VISION_REQUEST_TOPIC",
+            DEFAULT_VISION_REQUEST_TOPIC,
+        ),
+    )
+    parser.add_argument("--no-file-poll", action="store_true")
+    parser.add_argument(
+        "--ignore-existing-order",
+        action="store_true",
+        help="Start watching only after the current order file modification time.",
+    )
+    parser.add_argument(
+        "--once",
+        action="store_true",
+        help="Exit after one order finishes. Useful for live testing.",
+    )
+    parser.add_argument(
+        "--dry-run-order",
+        type=Path,
+        default=None,
+        help="Parse one order JSON and print the resolved AMR route without moving.",
+    )
+    parser.add_argument("--pick-delay", type=float, default=DEFAULT_PICK_DELAY_SEC)
+    parser.add_argument("--spin-timeout", type=float, default=0.1)
+    return parser.parse_args(remove_ros_args()[1:])
+
+
+def dry_run_order(order_path: Path) -> int:
+    order = read_json_file(order_path)
+    if order is None:
+        print(f"failed to read order JSON: {order_path}")
+        return 1
+
+    try:
+        steps = route_steps_from_order(order)
+    except (TypeError, ValueError) as error:
+        print(f"invalid order: {error}")
+        return 1
+
+    output_steps: list[dict[str, Any]] = []
+    route_plan = order.get("task", {}).get("route_plan", {})
+    vision_targets = (
+        route_plan.get("vision_targets", [])
+        if isinstance(route_plan, dict)
+        else []
+    )
+    for index, step in enumerate(steps):
+        step_type = str(step.get("type"))
+        row: dict[str, Any] = {
+            "index": index + 1,
+            "type": step_type,
+            "label": step_label(step),
+            "product_id": step.get("product_id"),
+            "object_id": step.get("object_id"),
+            "station_id": step.get("station_id"),
+            "role": step.get("role"),
+            "vision_text": step.get("vision_text"),
+        }
+
+        if step_type == "move":
+            row["amr_goal"] = goal_to_status(build_amr_goal_from_step(step))
+        elif step_type == "pick":
+            row["classes"] = step.get("vision_classes")
+            row["pick_target"] = step.get("pick_target")
+
+        output_steps.append(row)
+
+    output = {
+        "order_id": order_id(order),
+        "product_name": order_product_name(order),
+        "quantity": order_quantity(order),
+        "vision_targets": vision_targets,
+        "steps": output_steps,
+    }
+    print(json.dumps(output, ensure_ascii=False, indent=2))
+    return 0
+
+
+def main() -> None:
+    args = parse_args()
+
+    if args.dry_run_order is not None:
+        raise SystemExit(dry_run_order(args.dry_run_order))
+
+    rclpy.init()
+    node = UiOrderNavigator(
+        order_topic=args.order_topic,
+        order_file=args.order_file,
+        status_file=args.status_file,
+        vision_request_file=args.vision_request_file,
+        poll_order_file=not args.no_file_poll,
+        pick_delay_sec=args.pick_delay,
+        vision_request_topic=args.vision_request_topic,
+    )
+
+    if args.ignore_existing_order:
+        node.ignore_current_order_file()
+
+    try:
+        while rclpy.ok():
+            node.poll_order_file()
+            node.start_next_order_if_idle()
+            rclpy.spin_once(node, timeout_sec=max(0.01, float(args.spin_timeout)))
+
+            if args.once and node.completed_orders >= 1 and node.active_order is None:
+                break
+
+    except KeyboardInterrupt:
+        node.get_logger().warning("main_ui_test interrupted by user.")
+
+    finally:
+        node.cleanup()
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+
+
+if __name__ == "__main__":
+    main()

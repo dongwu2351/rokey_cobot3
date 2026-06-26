@@ -643,8 +643,11 @@ def save_result_json(
     overlay_path: Path,
 ) -> Path:
     image_height, image_width = image_rgb.shape[:2]
+    result_dict = result_to_dict(result)
+    status = "ok" if result is not None else "no_detection"
     payload = {
         "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "status": status,
         "world_frame": args.world_frame,
         "camera_frame_arg": args.camera_frame,
         "rgb_topic": args.rgb_topic,
@@ -683,8 +686,15 @@ def save_result_json(
         "asset_world": args.asset_world,
         "asset_prim_path": args.asset_prim_path,
         "asset_usd_file": args.asset_usd_file,
+        "detection_count": int(len(detections)),
         "detections": [detection_to_dict(item) for item in detections],
-        "selected_result": result_to_dict(result),
+        "selected_result": result_dict,
+        "selected_label": (
+            result.detection.label if result is not None else None
+        ),
+        "predicted_object_world_xyz_m": (
+            array_to_list(result.estimate.point_world_xyz_m) if result is not None else None
+        ),
         "overlay_path": str(overlay_path),
     }
     output.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")

@@ -51,11 +51,19 @@ def _selected_label(result_json: Path) -> str:
     selected = payload.get("selected_result") or {}
     detection = selected.get("selected_detection") or {}
     label = str(detection.get("label") or "").strip()
-    if not label:
-        classes = payload.get("classes") or []
-        if classes:
-            label = str(classes[0]).strip()
-    return label or "object"
+    return label
+
+
+def _vision_result_is_usable(result_json: Path) -> bool:
+    try:
+        payload = json.loads(result_json.read_text(encoding="utf-8"))
+    except Exception:
+        return False
+    selected = payload.get("selected_result") or {}
+    detection = selected.get("selected_detection") or {}
+    label = str(detection.get("label") or "").strip()
+    predicted = selected.get("predicted_object_world_xyz_m")
+    return bool(label) and isinstance(predicted, list) and len(predicted) == 3
 
 
 def _safe_name(text: str) -> str:
@@ -67,6 +75,11 @@ def configure_env() -> tuple[Path, str, str]:
     result_json = Path(result_json_text).expanduser() if result_json_text else _latest_vision_result_json()
     if not result_json.is_absolute():
         result_json = (Path.cwd() / result_json).resolve()
+    if not _vision_result_is_usable(result_json):
+        raise RuntimeError(
+            f"Vision result has no selected world result: {result_json}. "
+            "Run main_vision_ver1 with a visible detection first."
+        )
 
     label = _selected_label(result_json)
     prim_query = os.environ.get("COORD_CHECK_PRIM_QUERY", "").strip() or label
@@ -88,7 +101,12 @@ def main() -> None:
         print('exec(open("/home/yoonsik/cobot3_ws/isaacpjt/M0609/coord_check_active_stage_runner.py").read())')
         return
 
-    result_json, prim_query, output_json = configure_env()
+    try:
+        result_json, prim_query, output_json = configure_env()
+    except RuntimeError as exc:
+        print("[RUNNER]", exc)
+        return
+
     print("[RUNNER] result json :", result_json)
     print("[RUNNER] prim query  :", prim_query)
     print("[RUNNER] output json :", output_json)
@@ -102,4 +120,5 @@ def main() -> None:
         print("[RUNNER] coord_check exit code:", code)
 
 
-main()
+if __name__ == "__main__":
+    main()

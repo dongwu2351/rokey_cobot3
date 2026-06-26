@@ -147,6 +147,8 @@ class AmrNavigator(Node):
         self.goal = AmrGoal()
         self.done_callback: AmrDoneCallback | None = None
         self.result_reported = False
+        self.navigation_run_id = 0
+        self.cancelled_navigation_run_ids: set[int] = set()
 
         self.state = "IDLE"
         self.goal_handle = None
@@ -174,6 +176,8 @@ class AmrNavigator(Node):
         on_done: AmrDoneCallback | None = None,
     ) -> None:
         """Start Nav2 movement, then align, approach, and align again."""
+        self.navigation_run_id += 1
+        run_id = self.navigation_run_id
         self.goal = goal or AmrGoal()
         self.done_callback = on_done
         self.result_reported = False
@@ -230,15 +234,44 @@ class AmrNavigator(Node):
         self.state = "NAVIGATING"
         future = self.nav_client.send_goal_async(
             goal_msg,
-            feedback_callback=self.nav_feedback_callback,
+            feedback_callback=lambda feedback_msg: self.nav_feedback_callback(
+                feedback_msg,
+                run_id,
+            ),
         )
-        future.add_done_callback(self.nav_goal_response_callback)
+        future.add_done_callback(
+            lambda response_future: self.nav_goal_response_callback(
+                response_future,
+                run_id,
+            )
+        )
 
-    def nav_goal_response_callback(self, future) -> None:
+    def _is_current_navigation_run(self, run_id: int | None) -> bool:
+        return run_id is None or run_id == self.navigation_run_id
+
+    def nav_goal_response_callback(self, future, run_id: int | None = None) -> None:
+        if run_id in self.cancelled_navigation_run_ids:
+            try:
+                stale_goal_handle = future.result()
+            except Exception as error:
+                self.get_logger().warning(
+                    f"failed to receive cancelled Nav2 goal handle: {error}"
+                )
+            else:
+                self._cancel_goal_handle(stale_goal_handle)
+            self.cancelled_navigation_run_ids.discard(run_id)
+            return
+
+        if not self._is_current_navigation_run(run_id):
+            return
+
         try:
             self.goal_handle = future.result()
         except Exception as error:
             self._complete(False, f"failed to send Nav2 goal: {error}")
+            return
+
+        if not self._is_current_navigation_run(run_id):
             return
 
         if not self.goal_handle.accepted:
@@ -247,9 +280,17 @@ class AmrNavigator(Node):
 
         self.get_logger().info("Nav2 goal accepted.")
         result_future = self.goal_handle.get_result_async()
-        result_future.add_done_callback(self.nav_result_callback)
+        result_future.add_done_callback(
+            lambda nav_result_future: self.nav_result_callback(
+                nav_result_future,
+                run_id,
+            )
+        )
 
-    def nav_feedback_callback(self, feedback_msg) -> None:
+    def nav_feedback_callback(self, feedback_msg, run_id: int | None = None) -> None:
+        if not self._is_current_navigation_run(run_id):
+            return
+
         if self.state != "NAVIGATING":
             return
 
@@ -259,7 +300,10 @@ class AmrNavigator(Node):
             throttle_duration_sec=1.0,
         )
 
-    def nav_result_callback(self, future) -> None:
+    def nav_result_callback(self, future, run_id: int | None = None) -> None:
+        if not self._is_current_navigation_run(run_id):
+            return
+
         try:
             wrapped_result = future.result()
         except Exception as error:
@@ -275,6 +319,33 @@ class AmrNavigator(Node):
 
         self.state = "WAITING_BEFORE_ALIGN"
         self.delay_timer = self.create_timer(1.0, self.start_alignment_once)
+
+    def _cancel_goal_handle(self, goal_handle) -> None:
+        if goal_handle is None:
+            return
+
+        try:
+            goal_handle.cancel_goal_async()
+        except Exception as error:
+            self.get_logger().warning(f"failed to cancel Nav2 goal: {error}")
+
+    def cancel_current_goal(self) -> None:
+        current_run_id = self.navigation_run_id
+        if current_run_id > 0:
+            self.cancelled_navigation_run_ids.add(current_run_id)
+
+        self.navigation_run_id += 1
+        goal_handle = self.goal_handle
+        self.goal_handle = None
+        self.done_callback = None
+        self.result_reported = True
+
+        if goal_handle is not None:
+            self._cancel_goal_handle(goal_handle)
+            self.cancelled_navigation_run_ids.discard(current_run_id)
+
+        self.cleanup()
+        self.state = "CANCELLED"
 
     def start_alignment_once(self) -> None:
         if self.state != "WAITING_BEFORE_ALIGN":

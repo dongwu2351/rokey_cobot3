@@ -24,10 +24,18 @@ OUTPUT_JSON_ENV = "COORD_CHECK_OUTPUT_JSON"
 MAX_MATCHES_ENV = "COORD_CHECK_MAX_MATCHES"
 VISION_RESULT_DIR = Path("/home/yoonsik/cobot3_ws/isaacpjt/vision/vlm_test")
 DEFAULT_OFFLINE_USD_FILE = Path("/home/yoonsik/cobot3_ws/isaacpjt/M0609/integration_first.usd")
+DEFAULT_ACTIVE_STAGE_REPORTS = (
+    "coord_check_doll_active_stage_result.json",
+    "coord_check_teddy_bear_active_stage_result.json",
+)
 
 
 class StageUnavailableError(RuntimeError):
     """Raised when a normal Python process cannot access an Isaac active stage."""
+
+
+class CoordCheckInputError(RuntimeError):
+    """Raised when required comparison inputs are missing or unusable."""
 
 
 def _np3(v):
@@ -57,6 +65,18 @@ def parse_args():
         default=None,
         help="Summarize an existing coord_check report JSON and exit.",
     )
+    parser.add_argument(
+        "--summarize-default-active-stage",
+        action="store_true",
+        help="Summarize the default doll/teddy active-stage reports and exit.",
+    )
+    parser.add_argument(
+        "--wait-default-active-stage",
+        action="store_true",
+        help="Wait until the default doll/teddy active-stage reports are status=ok.",
+    )
+    parser.add_argument("--wait-timeout-sec", type=float, default=120.0)
+    parser.add_argument("--wait-poll-sec", type=float, default=2.0)
     parser.add_argument(
         "--print-isaac-snippet",
         action="store_true",
@@ -173,7 +193,12 @@ def get_stage():
 
     stage = omni.usd.get_context().get_stage()
     if stage is None:
-        raise RuntimeError("No active Isaac/Omniverse stage is available.")
+        raise StageUnavailableError(
+            "No Isaac/Omniverse active stage is available in this Python process. "
+            "Open or load a stage in Isaac first, run this script inside Isaac's "
+            "Script Editor/Python environment, or pass --usd-file <scene.usd> "
+            "for an offline USD check."
+        )
     return stage
 
 
@@ -315,6 +340,57 @@ def load_vision_world_result():
     }
 
 
+def _safe_list3(values):
+    if values is None:
+        return None
+    try:
+        return _list3(values)
+    except Exception:
+        return None
+
+
+def _load_vision_payload_for_summary(result_path, vision):
+    if vision is not None:
+        return vision.get("payload") or {}
+    if result_path is None:
+        return {}
+    try:
+        return json.loads(Path(result_path).read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def vision_summary_fields(result_path, vision):
+    payload = _load_vision_payload_for_summary(result_path, vision)
+    selected = payload.get("selected_result") or {}
+    detection = selected.get("selected_detection") or {}
+    predicted = None
+    if vision is not None:
+        predicted = vision.get("predicted_world")
+    if predicted is None:
+        predicted = selected.get("predicted_object_world_xyz_m")
+    if predicted is None:
+        predicted = payload.get("predicted_object_world_xyz_m")
+
+    label = None
+    if vision is not None:
+        label = vision.get("detection", {}).get("label")
+    if not label:
+        label = detection.get("label") or payload.get("selected_label")
+
+    detections = payload.get("detections") or []
+    detection_count = payload.get("detection_count")
+    if detection_count is None:
+        detection_count = len(detections)
+
+    return {
+        "vision_result_status": payload.get("status"),
+        "vision_detection_count": int(detection_count),
+        "vision_selected_label": label,
+        "vision_predicted_world_xyz_m": _safe_list3(predicted),
+    }
+
+
 def _split_env_list(value: str):
     return [item.strip() for item in value.split(",") if item.strip()]
 
@@ -390,7 +466,7 @@ def get_target_prim_paths():
         print(f"[WARN] prim query {queries} 에 맞는 prim을 찾지 못했습니다.")
 
     if omni is None:
-        raise RuntimeError(
+        raise CoordCheckInputError(
             f"No selected prim is available outside Isaac. Set {PRIM_PATH_ENV}=<prim path> "
             f"or {PRIM_QUERY_ENV}=<name query>."
         )
@@ -566,10 +642,13 @@ def save_reports_if_requested(reports):
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     best_match = get_best_vision_match(reports)
+    result_path, vision = load_vision_world_result()
+    vision_summary = vision_summary_fields(result_path, vision)
     payload = {
         "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         "status": "ok" if best_match is not None else "no_best_match",
         "vision_result_json_env": os.environ.get(VISION_RESULT_JSON_ENV),
+        "vision_result_json": str(result_path) if result_path is not None else None,
         "prim_path_env": os.environ.get(PRIM_PATH_ENV),
         "prim_query_env": os.environ.get(PRIM_QUERY_ENV),
         "usd_file_env": os.environ.get(USD_FILE_ENV),
@@ -579,8 +658,36 @@ def save_reports_if_requested(reports):
         "best_match": best_match,
         "reports": reports,
     }
+    payload.update(vision_summary)
     output_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     print("[VISION] comparison json saved:", output_path)
+    return output_path
+
+
+def save_error_report_if_requested(status: str, error: Exception | str):
+    output_path = output_report_path()
+    if output_path is None:
+        return None
+
+    result_path, vision = load_vision_world_result()
+    vision_summary = vision_summary_fields(result_path, vision)
+    payload = {
+        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "status": status,
+        "error": str(error),
+        "vision_result_json_env": os.environ.get(VISION_RESULT_JSON_ENV),
+        "vision_result_json": str(result_path) if result_path is not None else None,
+        "prim_path_env": os.environ.get(PRIM_PATH_ENV),
+        "prim_query_env": os.environ.get(PRIM_QUERY_ENV),
+        "usd_file_env": os.environ.get(USD_FILE_ENV),
+        "output_json_env": os.environ.get(OUTPUT_JSON_ENV),
+        "reports": [],
+        "best_match": None,
+    }
+    payload.update(vision_summary)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    print("[VISION] error report saved:", output_path)
     return output_path
 
 
@@ -590,6 +697,10 @@ def summarize_report(report_path_text):
     status = payload.get("status") or ("ok" if payload.get("best_match") else "unknown")
     print("[REPORT] path   :", report_path)
     print("[REPORT] status :", status)
+    if "vision_result_status" in payload:
+        print("[REPORT] vision status:", payload.get("vision_result_status"))
+    if "vision_detection_count" in payload:
+        print("[REPORT] vision detections:", payload.get("vision_detection_count"))
 
     if status == "stage_unavailable":
         print("[REPORT] note   : this is not an active-stage comparison result.")
@@ -607,6 +718,8 @@ def summarize_report(report_path_text):
     best = payload.get("best_match")
     if not best:
         print("[REPORT] best_match: unavailable")
+        if payload.get("error"):
+            print("[REPORT] error:", payload.get("error"))
         reports = payload.get("reports") or []
         error_count = sum(1 for report in reports if report.get("error"))
         print("[REPORT] reports:", len(reports), "errors:", error_count)
@@ -627,6 +740,49 @@ def summarize_report(report_path_text):
     )
     print("[REPORT] offset    :", np.round(best.get("recommended_world_offset_to_bbox_center_xyz_m"), 6))
     return 0
+
+
+def report_is_ok(report_path_text):
+    report_path = resolve_existing_report_path(report_path_text)
+    if not report_path.is_file():
+        return False
+    try:
+        payload = json.loads(report_path.read_text(encoding="utf-8"))
+    except Exception:
+        return False
+    return payload.get("status") == "ok" and bool(payload.get("best_match"))
+
+
+def summarize_report_set(report_names=DEFAULT_ACTIVE_STAGE_REPORTS):
+    exit_code = 0
+    for index, report_name in enumerate(report_names):
+        if index:
+            print("=" * 80)
+        report_path = resolve_existing_report_path(report_name)
+        if not report_path.is_file():
+            print("[REPORT] path   :", report_path)
+            print("[REPORT] status : missing")
+            exit_code = max(exit_code, 1)
+            continue
+        exit_code = max(exit_code, summarize_report(report_path))
+    return exit_code
+
+
+def wait_report_set(
+    report_names=DEFAULT_ACTIVE_STAGE_REPORTS,
+    timeout_sec=120.0,
+    poll_sec=2.0,
+):
+    deadline = time.monotonic() + max(0.0, float(timeout_sec))
+    poll = max(0.2, float(poll_sec))
+    while True:
+        if all(report_is_ok(name) for name in report_names):
+            print("[REPORT] all default active-stage reports are status=ok")
+            return summarize_report_set(report_names)
+        if time.monotonic() >= deadline:
+            print("[REPORT] wait timeout; latest report status:")
+            return summarize_report_set(report_names)
+        time.sleep(poll)
 
 
 def stage_unavailable_hints():
@@ -689,6 +845,7 @@ def save_stage_unavailable_report(exc):
     output_path = stage_unavailable_report_path(output_path)
 
     result_path, vision = load_vision_world_result()
+    vision_summary = vision_summary_fields(result_path, vision)
     payload = {
         "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         "status": "stage_unavailable",
@@ -696,12 +853,6 @@ def save_stage_unavailable_report(exc):
         "hints": stage_unavailable_hints(),
         "vision_result_json_env": os.environ.get(VISION_RESULT_JSON_ENV),
         "vision_result_json": str(result_path) if result_path is not None else None,
-        "vision_selected_label": (
-            vision["detection"].get("label") if vision is not None else None
-        ),
-        "vision_predicted_world_xyz_m": (
-            _list3(vision["predicted_world"]) if vision is not None else None
-        ),
         "prim_path_env": os.environ.get(PRIM_PATH_ENV),
         "prim_query_env": os.environ.get(PRIM_QUERY_ENV),
         "usd_file_env": os.environ.get(USD_FILE_ENV),
@@ -709,6 +860,7 @@ def save_stage_unavailable_report(exc):
         "reports": [],
         "best_match": None,
     }
+    payload.update(vision_summary)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     print("[VISION] stage-unavailable report saved:", output_path)
@@ -719,6 +871,13 @@ def main():
     args = parse_args()
     if args.summarize_report:
         return summarize_report(args.summarize_report)
+    if args.summarize_default_active_stage:
+        return summarize_report_set()
+    if args.wait_default_active_stage:
+        return wait_report_set(
+            timeout_sec=args.wait_timeout_sec,
+            poll_sec=args.wait_poll_sec,
+        )
     apply_cli_env(args)
     if args.print_isaac_snippet:
         print_isaac_script_editor_snippet()
@@ -728,6 +887,10 @@ def main():
     except StageUnavailableError as exc:
         print_stage_unavailable_help(exc)
         save_stage_unavailable_report(exc)
+        return 2
+    except CoordCheckInputError as exc:
+        print("[ERROR]", exc)
+        save_error_report_if_requested("input_error", exc)
         return 2
     print_best_vision_match(reports)
     save_reports_if_requested(reports)
