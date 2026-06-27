@@ -27,8 +27,8 @@ export RMW_IMPLEMENTATION=rmw_fastrtps_cpp
 터미널 1: M0609 Isaac Sim + ROS 파일 브리지 실행
 
 ```bash
-cd ~/cobot3_ws/isaacpjt/M0609
-bash run_m0609_pick_load_ros.sh
+cd ~/cobot3_ws
+./scripts/fk_run
 ```
 
 이 터미널이 `/m0609/pick_load_command`를 받아 `/tmp/m0609_pick_load_command.json`으로 넘기고, Isaac Sim에서 M0609 pick/load를 실제 수행합니다. AMR과 M0609 통합 실행을 하려면 이 터미널이 먼저 켜져 있어야 합니다.
@@ -228,8 +228,25 @@ M0609 로봇팔 제어는 ROS가 Isaac Sim 내부 객체를 직접 제어하는 
 권장 실행:
 
 ```bash
-cd ~/cobot3_ws/isaacpjt/M0609
-bash run_m0609_pick_load_ros.sh
+cd ~/cobot3_ws
+./scripts/fk_run
+```
+
+`./scripts/fk_run`은 이전 M0609/navigation helper 프로세스와 `/tmp/m0609_pick_load_*` 파일을 정리한 뒤, `ISAACSIM_PATH`와 `DISABLE_OTHER_ARTICULATIONS=0`을 설정하고 `isaacpjt/M0609/run_m0609_pick_load_ros.sh`를 실행합니다.
+
+실제 실행 전에 적용될 경로와 환경만 확인하려면:
+
+```bash
+cd ~/cobot3_ws
+./scripts/fk_run --dry-run
+```
+
+짧은 명령 alias를 쓰고 싶으면 터미널마다 한 번 source합니다.
+
+```bash
+cd ~/cobot3_ws
+source scripts/fk_setup.bash
+fk_run
 ```
 
 `run_m0609_pick_load_ros.sh`가 하는 일:
@@ -608,8 +625,7 @@ ROS 통신:
 cd ~/cobot3_ws
 source /opt/ros/humble/setup.bash
 source install/setup.bash
-cd isaacpjt/M0609
-bash run_m0609_pick_load_ros.sh
+./scripts/fk_run
 ```
 
 터미널 2:
@@ -684,8 +700,8 @@ echo $RMW_IMPLEMENTATION
 먼저 실행:
 
 ```bash
-cd ~/cobot3_ws/isaacpjt/M0609
-bash run_m0609_pick_load_ros.sh
+cd ~/cobot3_ws
+./scripts/fk_run
 ```
 
 ### Nav2 readiness timeout

@@ -27,7 +27,7 @@ if [[ -z "${ISAACSIM_PATH:-}" ]]; then
     "$HOME/dev_ws/isaac_sim/isaacsim"
     "$HOME/Downloads/isaac-sim-standalone-5.1.0-linux-x86_64"
     "$HOME/Downloads/isaac-sim-standalone-5.1 (1).0-linux-x86_64"
-    "/home/rokey/dev_ws/isaac_sim/isaacsim/_build/linux-x86_64/release"
+    "/home/yoonsik/dev_ws/isaac_sim/isaacsim/"
   )
   for candidate in "${ISAACSIM_CANDIDATES[@]}"; do
     if [[ -x "$candidate/python.sh" ]]; then
@@ -61,10 +61,10 @@ fi
 
 if [[ -z "${SCENE_USD:-}" ]]; then
   SCENE_CANDIDATES=(
-    "$HOME/cobot3_ws/isaacpjt/M0609/Collected_m0609_camera/integration_first.usd"
-    "$HOME/cobot3_ws/isaacpjt/Collected_m0609_camera/integration_first.usd"
-    "$HOME/cobot3_ws/isaacpjt/M0609/integration_first.usd"
-    "$HOME/Downloads/integration_first.usd"
+    "$HOME/cobot3_ws/isaacpjt/M0609/Collected_m0609_camera/integration_cart_two.usd"
+    "$HOME/cobot3_ws/isaacpjt/Collected_m0609_camera/integration_cart_two.usd"
+    "$HOME/cobot3_ws/isaacpjt/M0609/integration_cart_two.usd"
+    "$HOME/Downloads/integration_cart_two.usd"
   )
   for candidate in "${SCENE_CANDIDATES[@]}"; do
     if [[ -f "$candidate" ]]; then
@@ -75,14 +75,14 @@ if [[ -z "${SCENE_USD:-}" ]]; then
 fi
 
 if [[ -z "${SCENE_USD:-}" ]]; then
-  echo "[ERROR] integration_first.usd not found. Checked:"
+  echo "[ERROR] integration_cart_two.usd not found. Checked:"
   printf '  - %s\n' "${SCENE_CANDIDATES[@]}"
   echo "Set SCENE_USD explicitly, for example:"
-  echo '  SCENE_USD="$HOME/cobot3_ws/isaacpjt/Collected_m0609_camera/integration_first.usd" ./run_m0609_pick_load_ros.sh'
+  echo '  SCENE_USD="$HOME/cobot3_ws/isaacpjt/Collected_m0609_camera/integration_cart_two.usd" ./run_m0609_pick_load_ros.sh'
   exit 1
 fi
 
-# Robot paths for integration_first.usd
+# Robot paths for integration_cart_two.usd
 export ROBOT_CONTAINER_PRIM_PATH=${ROBOT_CONTAINER_PRIM_PATH:-/World/warehouse_prj2/assemble_finish/m0609_camera/m0609}
 export ARTICULATION_ROOT_PRIM_PATH=${ARTICULATION_ROOT_PRIM_PATH:-/World/warehouse_prj2/assemble_finish/m0609_camera/m0609/base_link}
 export MANIPULATOR_PRIM_PATH=${MANIPULATOR_PRIM_PATH:-$ARTICULATION_ROOT_PRIM_PATH}

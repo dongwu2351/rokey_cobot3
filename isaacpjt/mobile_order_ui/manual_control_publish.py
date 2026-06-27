@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 from datetime import datetime
 import json
+import math
 import os
 from pathlib import Path
 import uuid
@@ -47,6 +48,22 @@ def build_joint_payload(joints_deg: list[float], steps: int) -> dict:
     }
 
 
+def build_gripper_payload(width_mm: float) -> dict:
+    width = float(width_mm)
+    if not math.isfinite(width):
+        raise ValueError("gripper width must be finite")
+    if width < 0.0:
+        raise ValueError("gripper width must be greater than or equal to 0 mm")
+
+    return {
+        "id": make_command_id("ui_gripper"),
+        "mode": "gripper",
+        "gripper_width_mm": width,
+        "source": "streamlit_manual_control",
+        "created_at": datetime.now().isoformat(timespec="seconds"),
+    }
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -71,6 +88,19 @@ def parse_args() -> argparse.Namespace:
         ),
     )
 
+    gripper = subparsers.add_parser("gripper")
+    gripper.add_argument("--width-mm", type=float, required=True)
+    gripper.add_argument(
+        "--command-file",
+        type=Path,
+        default=Path(
+            os.environ.get(
+                "PICK_LOAD_COMMAND_FILE",
+                str(DEFAULT_M0609_COMMAND_FILE),
+            )
+        ),
+    )
+
     return parser.parse_args()
 
 
@@ -79,6 +109,21 @@ def main() -> None:
 
     if args.command == "joint":
         payload = build_joint_payload(args.joints_deg, args.steps)
+        atomic_write_json(args.command_file, payload)
+        print(
+            json.dumps(
+                {
+                    "command_file": str(args.command_file),
+                    "payload": payload,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return
+
+    if args.command == "gripper":
+        payload = build_gripper_payload(args.width_mm)
         atomic_write_json(args.command_file, payload)
         print(
             json.dumps(

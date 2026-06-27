@@ -129,6 +129,8 @@ GRIPPER_CLOSE_MAX = float(os.environ.get("GRIPPER_CLOSE_MAX", "0.50"))
 GRIPPER_OPEN_WIDTH_M = float(os.environ.get("GRIPPER_OPEN_WIDTH_M", "0.10"))
 GRIPPER_CLOSE = np.array([COORD_ONLY_CLOSED_JOINT, COORD_ONLY_CLOSED_JOINT], dtype=float)
 GRIPPER_DELTA = np.array([-0.5, -0.5], dtype=float)
+GRIPPER_COMMAND_HOLD_STEPS = int(os.environ.get("GRIPPER_COMMAND_HOLD_STEPS", "30"))
+MANUAL_STATUS_HOLD_SEC = float(os.environ.get("M0609_MANUAL_STATUS_HOLD_SEC", "5.0"))
 
 EE_OFFSET_Z_M = float(os.environ.get("EE_OFFSET_Z_M", "0.22"))
 EE_OFFSET = np.array([0.0, 0.0, EE_OFFSET_Z_M], dtype=float)
@@ -504,6 +506,101 @@ def get_arm_joint_status(robot) -> dict:
         "arm_joints_deg": arm_deg.tolist(),
         "full_joint_positions_rad": current.tolist(),
     }
+
+
+def get_gripper_command_joint_indices(robot) -> list[int]:
+    dof_names = _get_robot_dof_names(robot)
+    indices = []
+    missing = []
+    for name in GRIPPER_JOINTS:
+        if name in dof_names:
+            indices.append(dof_names.index(name))
+        else:
+            missing.append(name)
+    if missing:
+        raise RuntimeError(
+            f"GRIPPER_JOINTS not found in robot.dof_names: {missing}; "
+            f"dof_names={dof_names}"
+        )
+    return indices
+
+
+def get_observed_gripper_joint_indices(robot) -> list[int]:
+    dof_names = _get_robot_dof_names(robot)
+    configured = set(GRIPPER_JOINTS)
+    indices = []
+    for index, name in enumerate(dof_names):
+        low = str(name).lower()
+        if name in configured or "finger" in low or "knuckle" in low or "gripper" in low:
+            indices.append(index)
+    return indices
+
+
+def get_gripper_joint_status(robot, world=None, target_positions=None) -> dict:
+    current = _read_robot_joint_positions(
+        robot,
+        world=world,
+        retries=ARM_JOINT_POSITION_READ_RETRIES,
+        label="gripper joint status",
+    )
+    dof_names = _get_robot_dof_names(robot)
+    command_indices = get_gripper_command_joint_indices(robot)
+    observed_indices = get_observed_gripper_joint_indices(robot)
+
+    status = {
+        "dof_names": dof_names,
+        "gripper_joint_indices": command_indices,
+        "gripper_joint_names": [dof_names[i] for i in command_indices],
+        "current_gripper_joints_rad": current[command_indices].tolist(),
+        "observed_gripper_joint_indices": observed_indices,
+        "observed_gripper_joint_names": [dof_names[i] for i in observed_indices],
+        "observed_gripper_joints_rad": current[observed_indices].tolist(),
+        "full_joint_positions_rad": current.tolist(),
+    }
+    if target_positions is not None:
+        status["target_gripper_joints_rad"] = np.array(
+            target_positions,
+            dtype=float,
+        ).reshape(-1).tolist()
+    return status
+
+
+def apply_gripper_joint_command(robot, world, close_positions, hold_steps: int) -> dict:
+    positions = configure_gripper_close(robot, close_positions)
+    joint_indices = np.array(get_gripper_command_joint_indices(robot), dtype=np.int32)
+    warnings = []
+
+    for _ in range(max(1, int(hold_steps))):
+        applied = False
+        try:
+            robot.gripper.set_joint_positions(positions)
+            applied = True
+        except Exception as exc:
+            message = f"gripper.set_joint_positions failed: {exc}"
+            if message not in warnings:
+                warnings.append(message)
+
+        try:
+            robot.set_joint_positions(positions, joint_indices=joint_indices)
+            applied = True
+        except Exception as exc:
+            message = f"robot.set_joint_positions gripper DOFs failed: {exc}"
+            if message not in warnings:
+                warnings.append(message)
+
+        if not applied:
+            raise RuntimeError("; ".join(warnings) or "gripper command was not applied")
+
+        world.step(render=True)
+
+    status = get_gripper_joint_status(
+        robot,
+        world=world,
+        target_positions=positions,
+    )
+    if warnings:
+        status["gripper_set_warnings"] = warnings
+    return status
 
 
 def _parse_single_arm_joint_payload(payload: dict):
@@ -1334,6 +1431,7 @@ def main():
         grip_hold_done = False
         last_debug_log_time = 0.0
         last_status_time = 0.0
+        manual_status_hold_until = 0.0
 
         if PICK_LOAD_WAIT_FOR_COMMAND:
             command_interface.publish_status(state="waiting_command", message="waiting for coord_only start/end command")
@@ -1386,33 +1484,76 @@ def main():
                             mode=mode,
                             error=str(exc),
                         )
+                    manual_status_hold_until = time.time() + MANUAL_STATUS_HOLD_SEC
                     continue
 
                 if mode in ("gripper_only", "set_gripper", "gripper"):
                     print("\n" + "=" * 60)
                     print("[GRIPPER COMMAND] apply gripper link/joint values")
                     print("=" * 60)
+                    raw_payload = incoming.get("raw", {})
+                    hold_steps = max(
+                        1,
+                        int(
+                            raw_payload.get("gripper_hold_steps")
+                            or raw_payload.get("hold_steps")
+                            or GRIPPER_COMMAND_HOLD_STEPS
+                        ),
+                    )
                     print(
                         f"  gripper close = {_format_np(gripper_close_positions)} "
-                        f"source={incoming.get('gripper_close_source', 'default')}"
+                        f"source={incoming.get('gripper_close_source', 'default')} "
+                        f"hold_steps={hold_steps}"
                     )
-                    configure_gripper_close(robot, gripper_close_positions)
                     try:
-                        robot.gripper.set_joint_positions(gripper_close_positions)
+                        gripper_status = apply_gripper_joint_command(
+                            robot,
+                            my_world,
+                            gripper_close_positions,
+                            hold_steps,
+                        )
+                        print(
+                            "  gripper actual = "
+                            f"{_format_np(gripper_status['current_gripper_joints_rad'])} "
+                            f"names={gripper_status['gripper_joint_names']}"
+                        )
+                        status_payload = {
+                            "state": "gripper_done",
+                            "id": incoming["id"],
+                            "mode": mode,
+                            "gripper_close": np.array(gripper_close_positions, dtype=float).tolist(),
+                            "gripper_close_source": incoming.get("gripper_close_source", "default"),
+                            "gripper_hold_steps": hold_steps,
+                            "message": "gripper width command applied",
+                            **gripper_status,
+                        }
+                        for key in (
+                            "gripper_width_mm",
+                            "gripper_gap_mm",
+                            "gripper_opening_mm",
+                            "gripper_width_m",
+                            "gripper_gap_m",
+                            "gripper_opening_m",
+                        ):
+                            if key in raw_payload:
+                                status_payload[key] = raw_payload[key]
+                        command_interface.publish_status(**status_payload)
                     except Exception as exc:
-                        print(f"  [WARN] immediate gripper set_joint_positions failed: {exc}")
-                    for _ in range(10):
-                        my_world.step(render=True)
-                    command_interface.publish_status(
-                        state="gripper_done",
-                        id=incoming["id"],
-                        mode=mode,
-                        gripper_close=np.array(gripper_close_positions, dtype=float).tolist(),
-                        gripper_close_source=incoming.get("gripper_close_source", "default"),
-                    )
+                        print(f"  [GRIPPER ERROR] {exc}")
+                        traceback.print_exc()
+                        command_interface.publish_status(
+                            state="gripper_error",
+                            id=incoming["id"],
+                            mode=mode,
+                            error=str(exc),
+                            gripper_close=np.array(gripper_close_positions, dtype=float).tolist(),
+                            gripper_close_source=incoming.get("gripper_close_source", "default"),
+                        )
+                    manual_status_hold_until = time.time() + MANUAL_STATUS_HOLD_SEC
                     continue
 
                 active_cmd = incoming
+                manual_status_hold_until = 0.0
                 picking_position, placing_position = coordinate_to_pick_drop(
                     incoming["start"], incoming["end"], frame=incoming.get("frame", COORD_INPUT_FRAME)
                 )
@@ -1471,6 +1612,8 @@ def main():
 
             if not active:
                 now = time.time()
+                if now < manual_status_hold_until:
+                    continue
                 if now - last_status_time > 2.0:
                     command_interface.publish_status(state="waiting_command", message="waiting for coord_only start/end command")
                     last_status_time = now

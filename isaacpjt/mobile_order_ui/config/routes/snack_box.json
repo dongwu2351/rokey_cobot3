@@ -1,0 +1,14 @@
+{
+  "product_id": "snack_box",
+  "waypoints": [
+    {
+      "type": "pickup",
+      "name": "snack_box_pickup",
+      "goal": {
+        "x": 4.5,
+        "y": 3.8,
+        "yaw_deg": 90.0
+      }
+    }
+  ]
+}

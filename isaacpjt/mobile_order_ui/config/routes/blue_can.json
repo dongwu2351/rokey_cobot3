@@ -1,0 +1,14 @@
+{
+  "product_id": "blue_can",
+  "waypoints": [
+    {
+      "type": "pickup",
+      "name": "blue_can_pickup",
+      "goal": {
+        "x": 5.2,
+        "y": 4.1,
+        "yaw_deg": 90.0
+      }
+    }
+  ]
+}

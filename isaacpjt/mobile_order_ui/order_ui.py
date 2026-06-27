@@ -899,6 +899,50 @@ def submit_joint_command(joint_values_deg: list[float], steps: int) -> None:
     st.rerun()
 
 
+def submit_gripper_command(width_mm: float) -> None:
+    try:
+        width = require_finite_float(width_mm, "gripper width")
+        if width < 0.0:
+            raise ValueError("gripper width는 0 mm 이상이어야 합니다.")
+    except Exception as error:
+        st.error(str(error))
+        return
+
+    command = [
+        sys.executable,
+        str(MANUAL_CONTROL_SCRIPT),
+        "gripper",
+        "--width-mm",
+        str(width),
+        "--command-file",
+        str(M0609_COMMAND_FILE),
+    ]
+
+    try:
+        completed = subprocess.run(
+            command,
+            cwd=str(BASE_DIR),
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+        )
+    except Exception as error:
+        st.error(f"그리퍼 명령 스크립트 실행 실패: {error}")
+        return
+
+    if completed.returncode != 0:
+        detail = completed.stderr.strip() or completed.stdout.strip()
+        st.error(f"그리퍼 명령 발행 실패: {detail}")
+        return
+
+    st.session_state["manual_success_message"] = (
+        f"M0609 gripper width {width:.1f} mm 명령을 발행했습니다."
+    )
+    st.session_state["last_gripper_command_output"] = completed.stdout.strip()
+    st.rerun()
+
+
 def apply_custom_style() -> None:
     st.markdown(
         """
@@ -1478,6 +1522,39 @@ def show_manual_control_panel() -> None:
                 st.json(json.loads(st.session_state["last_joint_command_output"]))
             except (TypeError, json.JSONDecodeError):
                 st.code(str(st.session_state["last_joint_command_output"]))
+
+    st.divider()
+
+    gripper_width_column, gripper_button_column = st.columns([1, 2])
+
+    with gripper_width_column:
+        gripper_width_mm = float(
+            st.number_input(
+                "Gripper width mm",
+                min_value=0.0,
+                max_value=100.0,
+                value=50.0,
+                step=1.0,
+                format="%.1f",
+                key="manual_gripper_width_mm",
+            )
+        )
+
+    with gripper_button_column:
+        if st.button(
+            "그리퍼 너비 Publish",
+            key="manual_publish_gripper",
+            type="primary",
+            use_container_width=True,
+        ):
+            submit_gripper_command(gripper_width_mm)
+
+    if "last_gripper_command_output" in st.session_state:
+        with st.expander("최근 그리퍼 명령 확인"):
+            try:
+                st.json(json.loads(st.session_state["last_gripper_command_output"]))
+            except (TypeError, json.JSONDecodeError):
+                st.code(str(st.session_state["last_gripper_command_output"]))
 
     st.divider()
 

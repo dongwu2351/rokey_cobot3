@@ -1,0 +1,46 @@
+products:
+  red_can:
+    name: "빨간 캔"
+    description: "빨간색 음료 캔"
+    image: "assets/red_can.png"
+    stock: 5
+
+    nav_goal:
+      x: 3.779
+      y: 4.773
+      yaw_deg: 90.0
+
+    pick_position:
+      x: 4.907639
+      y: 6.904580
+      z: 0.220000
+
+    drop_position:
+      x: 3.632485
+      y: 6.064734
+      z: 0.340000
+
+    gripper_width_m: 0.05
+
+  blue_can:
+    name: "파란 캔"
+    description: "파란색 음료 캔"
+    image: "assets/blue_can.png"
+    stock: 3
+
+    nav_goal:
+      x: 5.200
+      y: 4.100
+      yaw_deg: 90.0
+
+    pick_position:
+      x: 5.900
+      y: 6.100
+      z: 0.220000
+
+    drop_position:
+      x: 3.632485
+      y: 6.064734
+      z: 0.340000
+
+    gripper_width_m: 0.05

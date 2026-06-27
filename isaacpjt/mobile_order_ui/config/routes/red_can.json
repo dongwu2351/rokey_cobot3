@@ -1,0 +1,14 @@
+{
+  "product_id": "red_can",
+  "waypoints": [
+    {
+      "type": "pickup",
+      "name": "red_can_pickup",
+      "goal": {
+        "x": 3.779,
+        "y": 4.773,
+        "yaw_deg": 90.0
+      }
+    }
+  ]
+}

@@ -1,0 +1,84 @@
+products:
+  red_can:
+    name: "레드 탄산음료"
+    short_name: "레드 캔"
+    description: "시원하게 즐기는 탄산음료 355ml"
+    category: "음료"
+    price: 1500
+    original_price: 1800
+    stock: 5
+    badge: "로봇배송"
+    image: "assets/red_can.png"
+
+    nav_goal:
+      x: 3.779
+      y: 4.773
+      yaw_deg: 90.0
+
+    pick_position:
+      x: 4.907639
+      y: 6.904580
+      z: 0.220000
+
+    drop_position:
+      x: 3.632485
+      y: 6.064734
+      z: 0.340000
+
+    gripper_width_m: 0.05
+
+  blue_can:
+    name: "블루 탄산음료"
+    short_name: "블루 캔"
+    description: "깔끔하고 상쾌한 탄산음료 355ml"
+    category: "음료"
+    price: 1300
+    original_price: 1600
+    stock: 3
+    badge: "로봇배송"
+    image: "assets/blue_can.png"
+
+    nav_goal:
+      x: 5.200
+      y: 4.100
+      yaw_deg: 90.0
+
+    pick_position:
+      x: 5.900
+      y: 6.100
+      z: 0.220000
+
+    drop_position:
+      x: 3.632485
+      y: 6.064734
+      z: 0.340000
+
+    gripper_width_m: 0.05
+
+  snack_box:
+    name: "크리스피 스낵"
+    short_name: "스낵"
+    description: "바삭한 식감의 간편 스낵"
+    category: "간식"
+    price: 2200
+    original_price: 2500
+    stock: 4
+    badge: "오늘 로봇배송"
+    image: "assets/snack_box.png"
+
+    nav_goal:
+      x: 4.500
+      y: 3.800
+      yaw_deg: 90.0
+
+    pick_position:
+      x: 5.100
+      y: 5.900
+      z: 0.220000
+
+    drop_position:
+      x: 3.632485
+      y: 6.064734
+      z: 0.340000
+
+    gripper_width_m: 0.05
