@@ -18,9 +18,10 @@ It receives only start/end coordinates through the ROS file bridge.
 By default these coordinates are USD stage WORLD coordinates:
 
   {"mode":"coord_only", "frame":"world", "start":[x,y,z], "end":[x,y,z]}
+  {"mode":"pick_close_only", "frame":"world", "pick_position":[x,y,z]}
 
 The robot moves to the world start target, descends according to the existing PickPlaceController
-sequence, closes the gripper, lifts, moves to end, descends, opens, and finishes.
+sequence, and either completes pick/drop or stops after closing the gripper at pick position.
 
 Important:
 - If there is a physical rigid/collider object at the start pose, the gripper can
@@ -229,6 +230,7 @@ ARM_JOINT_COMMAND_MODES = {
     "arm_joint", "arm_joints", "arm_joint_control", "joint_only",
 }
 ARM_JOINT_QUERY_MODES = {"get_joints", "query_joints", "read_joints", "joint_status"}
+PICK_CLOSE_ONLY_MODES = {"pick_close_only", "pick_only", "close_at_pick", "pick_and_close"}
 
 
 
@@ -1263,7 +1265,10 @@ class FileCommandInterface:
         payload.setdefault("time", time.time())
         try:
             tmp = self.status_file.with_suffix(self.status_file.suffix + ".tmp")
-            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2))
+            tmp.write_text(
+                json.dumps(payload, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
             tmp.replace(self.status_file)
         except Exception as exc:
             print(f"  [STATUS WARN] write failed: {exc}")
@@ -1276,7 +1281,7 @@ class FileCommandInterface:
             stamp = (stat.st_mtime_ns, stat.st_size)
             if stamp == self._last_stamp:
                 return None
-            payload = json.loads(self.command_file.read_text())
+            payload = json.loads(self.command_file.read_text(encoding="utf-8"))
             command_id = str(payload.get("id") or int(time.time() * 1000))
             if command_id == self._last_id:
                 self._last_stamp = stamp
@@ -1290,9 +1295,19 @@ class FileCommandInterface:
             close_positions, close_source = parse_gripper_close_from_payload(payload)
             is_gripper_only = mode in ("gripper_only", "set_gripper", "gripper")
             is_arm_joint_mode = mode in ARM_JOINT_COMMAND_MODES or mode in ARM_JOINT_QUERY_MODES
+            is_pick_close_only = mode in PICK_CLOSE_ONLY_MODES
             if is_gripper_only or is_arm_joint_mode:
                 start = None
                 end = None
+            elif is_pick_close_only:
+                start = _parse_vec3(
+                    payload.get("start")
+                    or payload.get("pick")
+                    or payload.get("pick_position")
+                    or payload.get("start_position"),
+                    "pick_position",
+                )
+                end = start.copy()
             else:
                 start = _parse_vec3(payload.get("start") or payload.get("pick") or payload.get("start_position"), "start")
                 end = _parse_vec3(payload.get("end") or payload.get("goal") or payload.get("place") or payload.get("goal_position"), "end")
@@ -1422,6 +1437,7 @@ def main():
                 print(f"  [WARN] world.play failed: {exc}")
 
         active = False
+        active_mode = None
         active_cmd = None
         picking_position = None
         placing_position = None
@@ -1553,6 +1569,7 @@ def main():
                     continue
 
                 active_cmd = incoming
+                active_mode = "pick_close_only" if mode in PICK_CLOSE_ONLY_MODES else "coord_only"
                 manual_status_hold_until = 0.0
                 picking_position, placing_position = coordinate_to_pick_drop(
                     incoming["start"], incoming["end"], frame=incoming.get("frame", COORD_INPUT_FRAME)
@@ -1593,7 +1610,7 @@ def main():
                 command_interface.publish_status(
                     state="running",
                     id=incoming["id"],
-                    mode="coord_only",
+                    mode=active_mode,
                     frame=incoming.get("frame", COORD_INPUT_FRAME),
                     start=incoming["start"].tolist(),
                     end=incoming["end"].tolist(),
@@ -1669,6 +1686,37 @@ def main():
                 grip_hold_done = True
                 print("  [GRIP HOLD DONE] lift starts")
 
+            if active_mode == "pick_close_only" and event >= 4 and (
+                grip_hold_done or not SEPARATE_DESCENT_AND_GRIP
+            ):
+                ee_pos, _ = robot.end_effector.get_world_pose()
+                gripper_status = get_gripper_joint_status(
+                    robot,
+                    world=my_world,
+                    target_positions=gripper_close_positions,
+                )
+                print("\n[PICK CLOSE DONE] pick position reached and gripper closed.")
+                command_interface.publish_status(
+                    state="pick_close_done",
+                    id=None if active_cmd is None else active_cmd["id"],
+                    mode=active_mode,
+                    frame=None if active_cmd is None else active_cmd.get("frame", COORD_INPUT_FRAME),
+                    pick_position_world=picking_position.tolist(),
+                    end_effector_world=np.asarray(ee_pos, dtype=float).tolist(),
+                    gripper_close=np.asarray(gripper_close_positions, dtype=float).tolist(),
+                    gripper_close_source=None if active_cmd is None else active_cmd.get("gripper_close_source", "default"),
+                    current_event=event,
+                    message="pick position reached and gripper closed",
+                    **gripper_status,
+                )
+                active = False
+                active_mode = None
+                active_cmd = None
+                picking_position = None
+                placing_position = None
+                manual_status_hold_until = time.time() + MANUAL_STATUS_HOLD_SEC
+                continue
+
             if SYNC_MOTION_POLICY_BASE_TO_WORLD and SYNC_MOTION_POLICY_BASE_EVERY_STEP:
                 sync_motion_policy_base_to_world(controller, verbose=False)
 
@@ -1704,13 +1752,14 @@ def main():
                 command_interface.publish_status(
                     state="done",
                     id=None if active_cmd is None else active_cmd["id"],
-                    mode="coord_only",
+                    mode=active_mode or "coord_only",
                     frame=None if active_cmd is None else active_cmd.get("frame", COORD_INPUT_FRAME),
                     pick_position_world=picking_position.tolist(),
                     drop_position_world=placing_position.tolist(),
                     message="coordinate-only pick/drop motion completed",
                 )
                 active = False
+                active_mode = None
                 active_cmd = None
                 picking_position = None
                 placing_position = None

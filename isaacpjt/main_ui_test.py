@@ -16,7 +16,9 @@ from datetime import datetime
 import json
 import os
 from pathlib import Path
+import time
 from typing import Any
+import uuid
 
 import rclpy
 from rclpy.utilities import remove_ros_args
@@ -28,9 +30,18 @@ from navigation import AmrGoal, AmrNavigationResult, AmrNavigator
 DEFAULT_ORDER_FILE = Path("/tmp/mobile_manipulator_order.json")
 DEFAULT_STATUS_FILE = Path("/tmp/mobile_manipulator_order_status.json")
 DEFAULT_VISION_REQUEST_FILE = Path("/tmp/mobile_manipulator_vision_request.json")
+DEFAULT_M0609_COMMAND_FILE = Path("/tmp/m0609_pick_load_command.json")
+DEFAULT_M0609_STATUS_FILE = Path("/tmp/m0609_pick_load_status.json")
 DEFAULT_ORDER_TOPIC = "/order_request"
 DEFAULT_VISION_REQUEST_TOPIC = "/vision_request"
 DEFAULT_PICK_DELAY_SEC = 1.0
+DEFAULT_M0609_POLL_SEC = 0.20
+DEFAULT_PICK_CLOSE_TIMEOUT_SEC = 180.0
+DEFAULT_JOINT_COMMAND_TIMEOUT_SEC = 90.0
+DEFAULT_GRIPPER_COMMAND_TIMEOUT_SEC = 45.0
+PICK_LIFT_JOINTS_DEG = [0.0, 0.0, 90.0, 0.0, 90.0, 0.0]
+PICK_TRANSFER_JOINTS_DEG = [180.0, 60.0, 60.0, 0.0, 60.0, 90.0]
+RELEASE_GRIPPER_WIDTH_MM = 110.0
 RETURN_HOME_COMMAND = "return_home"
 MANUAL_MOVE_COMMAND = "manual_move"
 HOME_STATION_IDS = {"home", "initial_position"}
@@ -48,6 +59,7 @@ NAV_STATE_TO_UI_STATE = {
 
 
 def atomic_write_json(path: Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
     temp_path = path.with_name(
         f".{path.name}.{os.getpid()}.{datetime.now().timestamp():.6f}.tmp"
     )
@@ -77,6 +89,78 @@ def _float_from_dict(data: dict[str, Any], key: str, label: str) -> float:
     return float(data[key])
 
 
+def _bool_value(value: Any, label: str) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized in {"1", "true", "yes", "on"}:
+            return True
+        if normalized in {"0", "false", "no", "off"}:
+            return False
+    raise ValueError(f"{label} must be a boolean value")
+
+
+def make_command_id(prefix: str) -> str:
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    suffix = uuid.uuid4().hex[:6]
+    return f"{prefix}_{timestamp}_{suffix}"
+
+
+def _position_list_from_dict(data: dict[str, Any], label: str) -> list[float]:
+    return [
+        _float_from_dict(data, "x", label),
+        _float_from_dict(data, "y", label),
+        _float_from_dict(data, "z", label),
+    ]
+
+
+def pick_position_from_step(step: dict[str, Any]) -> list[float]:
+    position = step.get("pick_position")
+    if isinstance(position, dict):
+        return _position_list_from_dict(position, "pick_position")
+
+    pick_target = step.get("pick_target")
+    if isinstance(pick_target, dict):
+        target_position = pick_target.get("position")
+        if isinstance(target_position, dict):
+            return _position_list_from_dict(target_position, "pick_target.position")
+
+    raise ValueError(f"{step_label(step)} pick step has no pick_position")
+
+
+def pick_frame_from_step(step: dict[str, Any]) -> str:
+    pick_target = step.get("pick_target")
+    if isinstance(pick_target, dict) and pick_target.get("frame"):
+        return str(pick_target.get("frame"))
+    return str(step.get("pick_frame") or "world")
+
+
+def gripper_width_m_from_step(step: dict[str, Any]) -> float:
+    if step.get("gripper_width_m") is not None:
+        return float(step["gripper_width_m"])
+
+    pick_target = step.get("pick_target")
+    if isinstance(pick_target, dict) and pick_target.get("gripper_width_m") is not None:
+        return float(pick_target["gripper_width_m"])
+
+    return 0.05
+
+
+def is_m0609_success_state(state: str, expected: set[str]) -> bool:
+    return state in expected
+
+
+def is_m0609_error_state(state: str) -> bool:
+    return state.endswith("_error") or state in {
+        "error",
+        "failed",
+        "command_error",
+    }
+
+
 def build_amr_goal_from_goal_data(
     goal_data: dict[str, Any],
     label: str,
@@ -102,6 +186,11 @@ def build_amr_goal_from_goal_data(
         goal.base_frame = str(goal_data["base_frame"])
     if "nav_ready_timeout_sec" in goal_data:
         goal.nav_ready_timeout_sec = float(goal_data["nav_ready_timeout_sec"])
+    if "require_nav2_lifecycle" in goal_data:
+        goal.require_nav2_lifecycle = _bool_value(
+            goal_data["require_nav2_lifecycle"],
+            f"{label}.require_nav2_lifecycle",
+        )
 
     return goal
 
@@ -282,15 +371,21 @@ def status_step_summary(
 
 
 def goal_to_status(goal: AmrGoal) -> dict[str, Any]:
+    align_yaw_deg = (
+        goal.goal_yaw_deg
+        if goal.align_yaw_deg is None
+        else goal.align_yaw_deg
+    )
     return {
         "x": goal.goal_x,
         "y": goal.goal_y,
         "yaw_deg": goal.goal_yaw_deg,
-        "align_yaw_deg": goal.align_yaw_deg,
+        "align_yaw_deg": align_yaw_deg,
         "fine_distance_m": goal.fine_distance,
         "goal_frame": goal.goal_frame,
         "align_frame": goal.align_frame,
         "base_frame": goal.base_frame,
+        "require_nav2_lifecycle": goal.require_nav2_lifecycle,
     }
 
 
@@ -303,8 +398,11 @@ class UiOrderNavigator(AmrNavigator):
         order_file: Path,
         status_file: Path,
         vision_request_file: Path,
+        m0609_command_file: Path,
+        m0609_status_file: Path,
         poll_order_file: bool,
         pick_delay_sec: float,
+        m0609_poll_sec: float,
         vision_request_topic: str,
     ) -> None:
         super().__init__(node_name="main_ui_test")
@@ -312,8 +410,11 @@ class UiOrderNavigator(AmrNavigator):
         self.order_file = order_file
         self.status_file = status_file
         self.vision_request_file = vision_request_file
+        self.m0609_command_file = m0609_command_file
+        self.m0609_status_file = m0609_status_file
         self.poll_order_file_enabled = poll_order_file
         self.pick_delay_sec = max(0.1, float(pick_delay_sec))
+        self.m0609_poll_sec = max(0.05, float(m0609_poll_sec))
         self.pending_orders: deque[dict[str, Any]] = deque()
         self.seen_order_ids: set[str] = set()
         self.active_order: dict[str, Any] | None = None
@@ -321,6 +422,9 @@ class UiOrderNavigator(AmrNavigator):
         self.active_steps: list[dict[str, Any]] = []
         self.active_step: dict[str, Any] | None = None
         self.active_step_index = 0
+        self.active_pick_sequence: list[dict[str, Any]] = []
+        self.active_pick_command: dict[str, Any] | None = None
+        self.active_pick_command_index = 0
         self.last_polled_modified_ns: int | None = None
         self.last_ui_state: str | None = None
         self.completed_orders = 0
@@ -346,6 +450,8 @@ class UiOrderNavigator(AmrNavigator):
         self.get_logger().info(
             f"writing vision request file: {self.vision_request_file}"
         )
+        self.get_logger().info(f"writing M0609 command file: {self.m0609_command_file}")
+        self.get_logger().info(f"reading M0609 status file: {self.m0609_status_file}")
         self.get_logger().info(
             f"publishing vision requests on {vision_request_topic}"
         )
@@ -532,27 +638,200 @@ class UiOrderNavigator(AmrNavigator):
         self.state = "PICKING"
         self._cancel_pick_timer()
         vision_request = self._publish_vision_request(step)
+        try:
+            self.active_pick_sequence = self._build_pick_sequence(step)
+        except ValueError as error:
+            self._fail_active_order(str(error))
+            return
+
+        self.active_pick_command = None
+        self.active_pick_command_index = 0
         self._write_order_status(
             self.active_order,
             state="picking",
-            message=f"{step_label(step)} 인식 text를 vision에 전달했습니다.",
+            message=f"{step_label(step)} M0609 피킹 시퀀스를 시작합니다.",
             product_name=step_label(step),
             vision_text=step.get("vision_text"),
             pick_target=step.get("pick_target"),
             vision_request=vision_request,
+            m0609_sequence=[
+                {
+                    "index": index + 1,
+                    "label": command["label"],
+                    "mode": command["payload"].get("mode"),
+                }
+                for index, command in enumerate(self.active_pick_sequence)
+            ],
             route_step=status_step_summary(
                 step,
                 self.active_step_index,
                 len(self.active_steps),
             ),
         )
+        self.get_logger().info(f"starting M0609 pick sequence: {step_label(step)}")
+        self._start_next_pick_command()
+
+    def _build_pick_sequence(self, step: dict[str, Any]) -> list[dict[str, Any]]:
+        pick_position = pick_position_from_step(step)
+        pick_frame = pick_frame_from_step(step)
+        close_width_m = gripper_width_m_from_step(step)
+        route_step = status_step_summary(
+            step,
+            self.active_step_index,
+            len(self.active_steps),
+        )
+        metadata = {
+            "source": "main_ui_test",
+            "order_id": self.active_order_id,
+            "step_id": step.get("step_id"),
+            "product_id": step.get("product_id"),
+            "object_id": step.get("object_id"),
+            "object_name": step_label(step),
+            "route_step": route_step,
+            "created_at": datetime.now().isoformat(timespec="seconds"),
+        }
+
+        return [
+            {
+                "label": "pick_position 접근 후 gripper 닫기",
+                "success_states": {"pick_close_done"},
+                "timeout_sec": DEFAULT_PICK_CLOSE_TIMEOUT_SEC,
+                "payload": {
+                    **metadata,
+                    "id": make_command_id("ui_pick_close"),
+                    "mode": "pick_close_only",
+                    "frame": pick_frame,
+                    "start": pick_position,
+                    "pick_position": pick_position,
+                    "gripper_width_m": close_width_m,
+                },
+            },
+            {
+                "label": "joint 1~6: 0,0,90,0,90,0",
+                "success_states": {"joint_done"},
+                "timeout_sec": DEFAULT_JOINT_COMMAND_TIMEOUT_SEC,
+                "payload": {
+                    **metadata,
+                    "id": make_command_id("ui_joint_lift"),
+                    "mode": "joint_control",
+                    "unit": "deg",
+                    "arm_joints_deg": PICK_LIFT_JOINTS_DEG,
+                    "joint_steps": 60,
+                },
+            },
+            {
+                "label": "joint 1~6: 180,60,60,0,60,90",
+                "success_states": {"joint_done"},
+                "timeout_sec": DEFAULT_JOINT_COMMAND_TIMEOUT_SEC,
+                "payload": {
+                    **metadata,
+                    "id": make_command_id("ui_joint_transfer"),
+                    "mode": "joint_control",
+                    "unit": "deg",
+                    "arm_joints_deg": PICK_TRANSFER_JOINTS_DEG,
+                    "joint_steps": 60,
+                },
+            },
+            {
+                "label": "gripper 11cm 열기",
+                "success_states": {"gripper_done"},
+                "timeout_sec": DEFAULT_GRIPPER_COMMAND_TIMEOUT_SEC,
+                "payload": {
+                    **metadata,
+                    "id": make_command_id("ui_gripper_open"),
+                    "mode": "gripper",
+                    "gripper_width_mm": RELEASE_GRIPPER_WIDTH_MM,
+                    "gripper_close_joint": 0.0,
+                    "gripper_hold_steps": 30,
+                },
+            },
+        ]
+
+    def _start_next_pick_command(self) -> None:
+        self._cancel_pick_timer()
+        if self.active_order is None or self.active_step is None:
+            return
+
+        if self.active_pick_command_index >= len(self.active_pick_sequence):
+            self._finish_pick_step()
+            return
+
+        command = self.active_pick_sequence[self.active_pick_command_index]
+        payload = command["payload"]
+        try:
+            atomic_write_json(self.m0609_command_file, payload)
+        except OSError as error:
+            self._fail_active_order(f"M0609 command write failed: {error}")
+            return
+
+        command["started_at"] = time.monotonic()
+        self.active_pick_command = command
+        self._write_order_status(
+            self.active_order,
+            state="picking",
+            message=(
+                f"M0609 명령 {self.active_pick_command_index + 1}/"
+                f"{len(self.active_pick_sequence)} 실행 중: {command['label']}"
+            ),
+            product_name=step_label(self.active_step),
+            m0609_command={
+                "id": payload.get("id"),
+                "mode": payload.get("mode"),
+                "label": command["label"],
+                "command_file": str(self.m0609_command_file),
+            },
+            route_step=status_step_summary(
+                self.active_step,
+                self.active_step_index,
+                len(self.active_steps),
+            ),
+        )
         self.get_logger().info(
-            f"simulating pick step for UI route: {step_label(step)}"
+            f"sent M0609 command {payload.get('id')}: {command['label']}"
         )
         self.pick_timer = self.create_timer(
-            self.pick_delay_sec,
-            self._finish_pick_step,
+            self.m0609_poll_sec,
+            self._poll_pick_command,
         )
+
+    def _poll_pick_command(self) -> None:
+        if (
+            self.active_order is None
+            or self.active_step is None
+            or self.active_pick_command is None
+        ):
+            return
+
+        command = self.active_pick_command
+        payload = command["payload"]
+        command_id = str(payload.get("id", ""))
+        status = read_json_file(self.m0609_status_file)
+        state = str(status.get("state", "") if isinstance(status, dict) else "")
+        status_id = str(status.get("id", "") if isinstance(status, dict) else "")
+
+        if status_id == command_id and is_m0609_error_state(state):
+            message = str(status.get("message") or status.get("error") or state)
+            self._fail_active_order(f"M0609 command failed: {message}")
+            return
+
+        if status_id == command_id and is_m0609_success_state(
+            state,
+            command["success_states"],
+        ):
+            self.get_logger().info(
+                f"M0609 command done {command_id}: {command['label']}"
+            )
+            self.active_pick_command_index += 1
+            self.active_pick_command = None
+            self._start_next_pick_command()
+            return
+
+        elapsed = time.monotonic() - float(command["started_at"])
+        if elapsed > float(command["timeout_sec"]):
+            self._fail_active_order(
+                f"M0609 command timeout after {elapsed:.1f}s: {command['label']}"
+            )
+            return
 
     def _publish_vision_request(self, step: dict[str, Any]) -> dict[str, Any] | None:
         vision_text = str(step.get("vision_text", "")).strip()
@@ -591,6 +870,9 @@ class UiOrderNavigator(AmrNavigator):
 
     def _finish_pick_step(self) -> None:
         self._cancel_pick_timer()
+        self.active_pick_sequence = []
+        self.active_pick_command = None
+        self.active_pick_command_index = 0
         self.active_step_index += 1
         self._start_next_route_step()
 
@@ -688,6 +970,9 @@ class UiOrderNavigator(AmrNavigator):
         self.active_steps = []
         self.active_step = None
         self.active_step_index = 0
+        self.active_pick_sequence = []
+        self.active_pick_command = None
+        self.active_pick_command_index = 0
         self.last_ui_state = None
 
     def _write_order_status(
@@ -757,6 +1042,16 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--m0609-command-file",
+        type=Path,
+        default=Path(os.environ.get("PICK_LOAD_COMMAND_FILE", str(DEFAULT_M0609_COMMAND_FILE))),
+    )
+    parser.add_argument(
+        "--m0609-status-file",
+        type=Path,
+        default=Path(os.environ.get("PICK_LOAD_STATUS_FILE", str(DEFAULT_M0609_STATUS_FILE))),
+    )
+    parser.add_argument(
         "--vision-request-topic",
         default=os.environ.get(
             "MOBILE_ORDER_VISION_REQUEST_TOPIC",
@@ -781,6 +1076,7 @@ def parse_args() -> argparse.Namespace:
         help="Parse one order JSON and print the resolved AMR route without moving.",
     )
     parser.add_argument("--pick-delay", type=float, default=DEFAULT_PICK_DELAY_SEC)
+    parser.add_argument("--m0609-poll-sec", type=float, default=DEFAULT_M0609_POLL_SEC)
     parser.add_argument("--spin-timeout", type=float, default=0.1)
     return parser.parse_args(remove_ros_args()[1:])
 
@@ -848,8 +1144,11 @@ def main() -> None:
         order_file=args.order_file,
         status_file=args.status_file,
         vision_request_file=args.vision_request_file,
+        m0609_command_file=args.m0609_command_file,
+        m0609_status_file=args.m0609_status_file,
         poll_order_file=not args.no_file_poll,
         pick_delay_sec=args.pick_delay,
+        m0609_poll_sec=args.m0609_poll_sec,
         vision_request_topic=args.vision_request_topic,
     )
 

@@ -85,7 +85,19 @@ class M0609PickLoadFileBridge(Node):
             "set_gripper",
             "gripper",
         }
-        if mode not in non_pick_modes:
+        pick_close_only_modes = {
+            "pick_close_only",
+            "pick_only",
+            "close_at_pick",
+            "pick_and_close",
+        }
+        if mode in pick_close_only_modes:
+            self._validate_vector(
+                payload,
+                ("start", "start_position", "pick", "pick_position"),
+                "pick_position",
+            )
+        elif mode not in non_pick_modes:
             self._validate_vector(payload, ("start", "start_position", "pick", "pick_position"), "start")
             self._validate_vector(payload, ("end", "goal", "goal_position", "place", "place_position"), "end")
         payload["bridge_received_time"] = time.time()
@@ -95,7 +107,10 @@ class M0609PickLoadFileBridge(Node):
         try:
             payload = self._normalize_payload(msg.data)
             tmp_path = self.command_file.with_suffix(self.command_file.suffix + ".tmp")
-            tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2))
+            tmp_path.write_text(
+                json.dumps(payload, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
             tmp_path.replace(self.command_file)
             self.get_logger().info(
                 f"wrote command id={payload.get('id')} "
@@ -115,7 +130,7 @@ class M0609PickLoadFileBridge(Node):
             stamp = (stat.st_mtime_ns, stat.st_size)
             if stamp == self._last_status_stamp:
                 return
-            data = self.status_file.read_text()
+            data = self.status_file.read_text(encoding="utf-8")
             # Ensure it is valid JSON before publishing.
             json.loads(data)
             msg = String()

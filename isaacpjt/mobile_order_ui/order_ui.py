@@ -107,10 +107,12 @@ def load_objects() -> dict[str, dict[str, Any]]:
 
 def normalize_goal(goal: dict[str, Any], label: str) -> dict[str, Any]:
     try:
+        yaw_deg = float(goal.get("yaw_deg", goal.get("yaw", 0.0)))
         normalized: dict[str, Any] = {
             "x": float(goal["x"]),
             "y": float(goal["y"]),
-            "yaw_deg": float(goal.get("yaw_deg", goal.get("yaw", 0.0))),
+            "yaw_deg": yaw_deg,
+            "align_yaw_deg": yaw_deg,
         }
     except (KeyError, TypeError, ValueError) as error:
         raise ValueError(f"{label} goal 형식이 올바르지 않습니다.") from error
@@ -693,10 +695,12 @@ def create_direct_move_order(
     y: float,
     yaw_deg: float,
 ) -> dict[str, Any]:
+    yaw = require_finite_float(yaw_deg, "yaw")
     goal = {
         "x": require_finite_float(x, "x"),
         "y": require_finite_float(y, "y"),
-        "yaw_deg": require_finite_float(yaw_deg, "yaw"),
+        "yaw_deg": yaw,
+        "align_yaw_deg": yaw,
     }
     route_steps = [
         {

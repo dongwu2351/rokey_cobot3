@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""AMR navigation node extracted from M0609/nav_align_approach.py."""
+"""AMR navigation node for Nav2 movement, yaw alignment, and fine approach."""
 
 from __future__ import annotations
 
@@ -27,7 +27,6 @@ from tf2_ros import Buffer, TransformException, TransformListener
 DEFAULT_GOAL_X = 3.779
 DEFAULT_GOAL_Y = 4.773
 DEFAULT_GOAL_YAW_DEG = 90.0
-DEFAULT_ALIGN_YAW_DEG = 90.0
 DEFAULT_FINE_DISTANCE = 0.80
 DEFAULT_GOAL_FRAME = "map"
 DEFAULT_ALIGN_FRAME = "map"
@@ -69,13 +68,14 @@ class AmrGoal:
     goal_x: float = DEFAULT_GOAL_X
     goal_y: float = DEFAULT_GOAL_Y
     goal_yaw_deg: float = DEFAULT_GOAL_YAW_DEG
-    align_yaw_deg: float = DEFAULT_ALIGN_YAW_DEG
+    align_yaw_deg: float | None = None
     fine_distance: float = DEFAULT_FINE_DISTANCE
     goal_frame: str = DEFAULT_GOAL_FRAME
     align_frame: str = DEFAULT_ALIGN_FRAME
     base_frame: str = DEFAULT_BASE_FRAME
     use_odom_yaw_fallback: bool = True
     nav_ready_timeout_sec: float = DEFAULT_NAV_READY_TIMEOUT_SEC
+    require_nav2_lifecycle: bool = False
 
 
 @dataclass
@@ -158,7 +158,7 @@ class AmrNavigator(Node):
         self.scan_relay_sub = None
         self.scan_relay_count = 0
 
-        self.target_align_yaw = math.radians(self.goal.align_yaw_deg)
+        self.target_align_yaw = math.radians(self._resolved_align_yaw_deg())
         self.latest_odom_x: float | None = None
         self.latest_odom_y: float | None = None
         self.latest_odom_yaw: float | None = None
@@ -175,17 +175,17 @@ class AmrNavigator(Node):
         goal: AmrGoal | None = None,
         on_done: AmrDoneCallback | None = None,
     ) -> None:
-        """Start Nav2 movement, then align, approach, and align again."""
+        """Start Nav2 movement, align, approach, then align again."""
         self.navigation_run_id += 1
         run_id = self.navigation_run_id
         self.goal = goal or AmrGoal()
         self.done_callback = on_done
         self.result_reported = False
-        self.target_align_yaw = math.radians(self.goal.align_yaw_deg)
+        self.target_align_yaw = math.radians(self._resolved_align_yaw_deg())
 
         self.get_logger().info(
-            "Nav2 move -> first align -> "
-            f"{self.goal.fine_distance * 100:.0f}cm approach -> final align"
+            "Nav2 move -> yaw align -> "
+            f"{self.goal.fine_distance * 100:.0f}cm approach -> yaw align"
         )
         self._maybe_enable_front_scan_relay()
         self.get_logger().info(
@@ -193,7 +193,8 @@ class AmrNavigator(Node):
             f"goal={self.goal.goal_frame}, "
             f"align={self.goal.align_frame}, "
             f"base={self.goal.base_frame}, "
-            f"odom_yaw_fallback={self.goal.use_odom_yaw_fallback}"
+            f"odom_yaw_fallback={self.goal.use_odom_yaw_fallback}, "
+            f"require_nav2_lifecycle={self.goal.require_nav2_lifecycle}"
         )
         self.get_logger().info(
             "AMR initial pose publishing disabled; use RViz 2D Pose Estimate."
@@ -245,6 +246,11 @@ class AmrNavigator(Node):
                 run_id,
             )
         )
+
+    def _resolved_align_yaw_deg(self) -> float:
+        if self.goal.align_yaw_deg is None:
+            return float(self.goal.goal_yaw_deg)
+        return float(self.goal.align_yaw_deg)
 
     def _is_current_navigation_run(self, run_id: int | None) -> bool:
         return run_id is None or run_id == self.navigation_run_id
@@ -354,7 +360,7 @@ class AmrNavigator(Node):
         self._cancel_delay_timer()
         self.state = "ALIGNING_FIRST"
         self.get_logger().info(
-            f"first yaw alignment target: {self.goal.align_yaw_deg:.3f} deg"
+            f"first yaw alignment target: {self._resolved_align_yaw_deg():.3f} deg"
         )
         self._restart_control_timer()
 
@@ -448,11 +454,16 @@ class AmrNavigator(Node):
             )
             blockers.append(f"Nav2 lifecycle inactive ({detail})")
         if missing_lifecycle:
-            blockers.append(
-                "Nav2 lifecycle state unavailable ("
-                + ", ".join(missing_lifecycle)
-                + ")"
-            )
+            detail = ", ".join(missing_lifecycle)
+            if self.goal.require_nav2_lifecycle:
+                blockers.append(f"Nav2 lifecycle state unavailable ({detail})")
+            else:
+                self.get_logger().warning(
+                    "Nav2 lifecycle state unavailable ("
+                    f"{detail}); continuing because {NAV_ACTION_NAME} "
+                    "action server is available",
+                    throttle_duration_sec=2.0,
+                )
 
         if require_pose_source and not self._has_pose_source():
             blockers.append(
@@ -550,19 +561,23 @@ class AmrNavigator(Node):
 
         self.get_logger().info(
             f"{phase}: current={current_deg:.2f}, "
-            f"target={self.goal.align_yaw_deg:.2f}, error={error_deg:.2f} deg",
+            f"target={self._resolved_align_yaw_deg():.2f}, "
+            f"error={error_deg:.2f} deg",
             throttle_duration_sec=0.25,
         )
 
         if abs_error_deg <= YAW_TOLERANCE_DEG:
             self.stop_robot()
             self._cancel_control_timer()
-
             if final_alignment:
-                self.get_logger().info(f"final yaw alignment done: {current_deg:.2f} deg")
+                self.get_logger().info(
+                    f"final yaw alignment done: {current_deg:.2f} deg"
+                )
                 self._complete(True, "AMR navigation completed.")
             else:
-                self.get_logger().info(f"first yaw alignment done: {current_deg:.2f} deg")
+                self.get_logger().info(
+                    f"first yaw alignment done: {current_deg:.2f} deg"
+                )
                 self.state = "WAITING_BEFORE_APPROACH"
                 self.delay_timer = self.create_timer(0.5, self.start_approach_once)
             return
@@ -691,7 +706,7 @@ class AmrNavigator(Node):
         self._cancel_delay_timer()
         self.state = "ALIGNING_FINAL"
         self.get_logger().info(
-            f"final yaw alignment target: {self.goal.align_yaw_deg:.3f} deg"
+            f"final yaw alignment target: {self._resolved_align_yaw_deg():.3f} deg"
         )
         self._restart_control_timer()
 

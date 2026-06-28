@@ -21,6 +21,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--base-frame", default=None)
     parser.add_argument("--no-odom-yaw-fallback", action="store_true")
     parser.add_argument("--nav-ready-timeout", type=float, default=None)
+    parser.add_argument("--require-nav2-lifecycle", action="store_true")
     return parser.parse_args(remove_ros_args()[1:])
 
 
@@ -43,6 +44,8 @@ def main() -> None:
         goal.use_odom_yaw_fallback = False
     if args.nav_ready_timeout is not None:
         goal.nav_ready_timeout_sec = float(args.nav_ready_timeout)
+    if args.require_nav2_lifecycle:
+        goal.require_nav2_lifecycle = True
 
     rclpy.init()
     node = AmrNavigator()
