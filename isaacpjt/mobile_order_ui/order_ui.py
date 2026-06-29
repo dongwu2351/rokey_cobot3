@@ -49,7 +49,10 @@ def load_products() -> dict[str, dict[str, Any]]:
 
     object_products = load_object_products()
     if object_products:
-        return object_products
+        return {
+            **object_products,
+            **products,
+        }
 
     return products
 
@@ -1678,6 +1681,7 @@ def main() -> None:
             <span>전체상품</span>
             <span>음료</span>
             <span>간식</span>
+            <span>피킹 대상</span>
             <span>생활용품</span>
             <span>로봇배송 안내</span>
         </div>

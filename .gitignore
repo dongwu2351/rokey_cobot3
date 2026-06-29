@@ -8,6 +8,8 @@ __pycache__/
 *.onnx
 *.pt
 *.pth
+mobileclip2_b.ts
+mobileclip_blt.ts
 Collected_*/
 
 */.vscode/*

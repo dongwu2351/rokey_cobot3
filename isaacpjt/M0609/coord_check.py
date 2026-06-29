@@ -329,14 +329,30 @@ def load_vision_world_result():
     if not selected:
         return result_path, None
 
-    predicted = _array_from_json(selected.get("predicted_object_world_xyz_m"))
+    predicted = _array_from_json(
+        selected.get("predicted_object_world_xyz_m")
+        or payload.get("predicted_object_world_xyz_m")
+    )
+    predicted_calibrated = _array_from_json(
+        selected.get("predicted_object_world_xyz_m_calibrated")
+        or payload.get("predicted_object_world_xyz_m_calibrated")
+    )
     detection = selected.get("selected_detection") or {}
-    estimate = selected.get("bbox_center_estimate") or {}
+    estimate_mode = selected.get("estimate_mode") or payload.get("estimate_mode")
+    estimate = (
+        selected.get("surface_slice_estimate")
+        or selected.get("bbox_center_estimate")
+        or {}
+    )
+    calibration = selected.get("camera_world_calibration") or payload.get("camera_world_calibration")
     return result_path, {
         "payload": payload,
         "predicted_world": predicted,
+        "predicted_world_calibrated": predicted_calibrated,
         "detection": detection,
         "estimate": estimate,
+        "estimate_mode": estimate_mode,
+        "camera_world_calibration": calibration,
     }
 
 
@@ -371,6 +387,13 @@ def vision_summary_fields(result_path, vision):
         predicted = selected.get("predicted_object_world_xyz_m")
     if predicted is None:
         predicted = payload.get("predicted_object_world_xyz_m")
+    predicted_calibrated = None
+    if vision is not None:
+        predicted_calibrated = vision.get("predicted_world_calibrated")
+    if predicted_calibrated is None:
+        predicted_calibrated = selected.get("predicted_object_world_xyz_m_calibrated")
+    if predicted_calibrated is None:
+        predicted_calibrated = payload.get("predicted_object_world_xyz_m_calibrated")
 
     label = None
     if vision is not None:
@@ -387,7 +410,9 @@ def vision_summary_fields(result_path, vision):
         "vision_result_status": payload.get("status"),
         "vision_detection_count": int(detection_count),
         "vision_selected_label": label,
+        "vision_estimate_mode": selected.get("estimate_mode") or payload.get("estimate_mode"),
         "vision_predicted_world_xyz_m": _safe_list3(predicted),
+        "vision_predicted_world_xyz_m_calibrated": _safe_list3(predicted_calibrated),
     }
 
 
@@ -474,7 +499,7 @@ def get_target_prim_paths():
     return []
 
 
-def print_vision_comparison(prim_path: str, prim_xyz, bbox):
+def print_vision_comparison(prim_path: str, prim_xyz, bbox=None):
     result_path, vision = load_vision_world_result()
     if result_path is None:
         print("[VISION] 비교할 result json이 없습니다.")
@@ -487,43 +512,123 @@ def print_vision_comparison(prim_path: str, prim_xyz, bbox):
         return None
 
     predicted = vision["predicted_world"]
+    predicted_calibrated = vision.get("predicted_world_calibrated")
     detection = vision["detection"]
     estimate = vision["estimate"]
+    estimate_mode = vision.get("estimate_mode")
+    calibration = vision.get("camera_world_calibration") or {}
     if predicted is None:
         print("[VISION] predicted_object_world_xyz_m이 없습니다.")
         return None
 
-    bbox_center = np.asarray(bbox["bbox_center"], dtype=float).reshape(3)
     prim_xyz = np.asarray(prim_xyz, dtype=float).reshape(3)
-    bbox_delta = predicted - bbox_center
     xyz_delta = predicted - prim_xyz
-    bbox_offset = bbox_center - predicted
     xyz_offset = prim_xyz - predicted
+    calibrated_delta = None
+    calibrated_offset = None
+    if predicted_calibrated is not None:
+        predicted_calibrated = np.asarray(predicted_calibrated, dtype=float).reshape(3)
+        calibrated_delta = predicted_calibrated - prim_xyz
+        calibrated_offset = prim_xyz - predicted_calibrated
+    bbox_center = None
+    bbox_delta = None
+    bbox_offset = None
+    if bbox is not None:
+        bbox_center = np.asarray(bbox["bbox_center"], dtype=float).reshape(3)
+        bbox_delta = predicted - bbox_center
+        bbox_offset = bbox_center - predicted
 
     print("[VISION] label/conf        :", detection.get("label"), detection.get("confidence"))
-    print("[VISION] bbox center uv    :", np.round(estimate.get("bbox_center_uv", []), 3))
-    print("[VISION] depth [m]         :", estimate.get("depth_m"))
+    print("[VISION] estimate mode     :", estimate_mode)
+    if estimate_mode == "surface-slice" or "pick_world_xyz_m" in estimate:
+        print("[VISION] surface uv        :", np.round(estimate.get("pick_image_uv", []), 3))
+        print("[VISION] max world z [m]   :", estimate.get("max_world_z_m"))
+        print("[VISION] slice count       :", estimate.get("surface_slice_point_count"))
+        print("[VISION] valid mask count  :", estimate.get("valid_mask_point_count"))
+    else:
+        print("[VISION] bbox center uv    :", np.round(estimate.get("bbox_center_uv", []), 3))
+        print("[VISION] depth [m]         :", estimate.get("depth_m"))
     print("[VISION] predicted world   :", np.round(predicted, 6))
-    print("[VISION] delta vs bbox ctr :", np.round(bbox_delta, 6), "norm=", round(float(np.linalg.norm(bbox_delta)), 6))
     print("[VISION] delta vs prim xyz :", np.round(xyz_delta, 6), "norm=", round(float(np.linalg.norm(xyz_delta)), 6))
-    print("[VISION] offset to bbox ctr:", np.round(bbox_offset, 6))
+    if predicted_calibrated is not None:
+        print("[VISION] calib world       :", np.round(predicted_calibrated, 6))
+        print(
+            "[VISION] calib vs prim xyz :",
+            np.round(calibrated_delta, 6),
+            "norm=",
+            round(float(np.linalg.norm(calibrated_delta)), 6),
+        )
+        print(
+            "[VISION] calib cam xyz     :",
+            np.round(
+                (calibration.get("calibrated_camera_pose_world") or {}).get("xyz_m", []),
+                6,
+            ),
+        )
+        print(
+            "[VISION] cam trans delta   :",
+            np.round(calibration.get("translation_delta_m", []), 6),
+        )
+    if bbox_delta is not None:
+        print("[VISION] delta vs bbox ctr :", np.round(bbox_delta, 6), "norm=", round(float(np.linalg.norm(bbox_delta)), 6))
+    print("[VISION] offset to prim xyz:", np.round(xyz_offset, 6))
+    if calibrated_offset is not None:
+        print("[VISION] calib offset prim :", np.round(calibrated_offset, 6))
+    if bbox_offset is not None:
+        print("[VISION] offset to bbox ctr:", np.round(bbox_offset, 6))
     print("[VISION] prim compared     :", prim_path)
     return {
         "vision_result_json": str(result_path),
         "prim_path": prim_path,
+        "validation_target": "prim_translation",
+        "vision_estimate_mode": estimate_mode,
         "vision_label": detection.get("label"),
         "vision_confidence": detection.get("confidence"),
         "bbox_center_uv": estimate.get("bbox_center_uv"),
         "depth_m": estimate.get("depth_m"),
+        "surface_pick_image_uv": estimate.get("pick_image_uv"),
+        "max_world_z_m": estimate.get("max_world_z_m"),
+        "slice_tolerance_m": estimate.get("slice_tolerance_m"),
+        "surface_slice_point_count": estimate.get("surface_slice_point_count"),
+        "valid_mask_point_count": estimate.get("valid_mask_point_count"),
         "predicted_world_xyz_m": _list3(predicted),
+        "predicted_world_xyz_m_calibrated": (
+            _list3(predicted_calibrated) if predicted_calibrated is not None else None
+        ),
         "prim_world_xyz_m": _list3(prim_xyz),
-        "prim_bbox_center_world_xyz_m": _list3(bbox_center),
-        "delta_vs_prim_bbox_center_xyz_m": _list3(bbox_delta),
-        "delta_vs_prim_bbox_center_norm_m": float(np.linalg.norm(bbox_delta)),
+        "prim_bbox_center_world_xyz_m": _list3(bbox_center) if bbox_center is not None else None,
+        "delta_vs_validation_target_xyz_m": _list3(xyz_delta),
+        "delta_vs_validation_target_norm_m": float(np.linalg.norm(xyz_delta)),
+        "delta_vs_prim_xyz_m_calibrated": (
+            _list3(calibrated_delta) if calibrated_delta is not None else None
+        ),
+        "delta_vs_prim_xyz_norm_m_calibrated": (
+            float(np.linalg.norm(calibrated_delta)) if calibrated_delta is not None else None
+        ),
+        "delta_vs_prim_bbox_center_xyz_m": _list3(bbox_delta) if bbox_delta is not None else None,
+        "delta_vs_prim_bbox_center_norm_m": (
+            float(np.linalg.norm(bbox_delta)) if bbox_delta is not None else None
+        ),
         "delta_vs_prim_xyz_m": _list3(xyz_delta),
         "delta_vs_prim_xyz_norm_m": float(np.linalg.norm(xyz_delta)),
-        "recommended_world_offset_to_bbox_center_xyz_m": _list3(bbox_offset),
+        "recommended_world_offset_to_bbox_center_xyz_m": (
+            _list3(bbox_offset) if bbox_offset is not None else None
+        ),
         "recommended_world_offset_to_prim_xyz_m": _list3(xyz_offset),
+        "recommended_world_offset_to_prim_xyz_m_calibrated": (
+            _list3(calibrated_offset) if calibrated_offset is not None else None
+        ),
+        "camera_pose_world_calibrated_from_reference_xyz_m": (
+            _safe_list3((calibration.get("calibrated_camera_pose_world") or {}).get("xyz_m"))
+            if calibration
+            else None
+        ),
+        "camera_to_world_translation_delta_m": (
+            _safe_list3(calibration.get("translation_delta_m")) if calibration else None
+        ),
+        "camera_to_world_calibration_residual_norm_m": (
+            calibration.get("residual_norm_m") if calibration else None
+        ),
     }
 
 
@@ -533,7 +638,16 @@ def get_best_vision_match(reports):
         comparison = report.get("vision_comparison")
         if not comparison:
             continue
-        norm = comparison.get("delta_vs_prim_bbox_center_norm_m")
+        norm = None
+        for key in (
+            "delta_vs_validation_target_norm_m",
+            "delta_vs_prim_xyz_norm_m",
+            "delta_vs_prim_bbox_center_norm_m",
+        ):
+            value = comparison.get(key)
+            if value is not None:
+                norm = value
+                break
         if norm is None:
             continue
         candidates.append((float(norm), comparison))
@@ -549,22 +663,26 @@ def print_best_vision_match(reports):
         return None
 
     print("[VISION] best match        :", best["prim_path"])
-    print(
-        "[VISION] best bbox delta   :",
-        np.round(best["delta_vs_prim_bbox_center_xyz_m"], 6),
-        "norm=",
-        round(float(best["delta_vs_prim_bbox_center_norm_m"]), 6),
-    )
-    print(
-        "[VISION] best bbox offset  :",
-        np.round(best["recommended_world_offset_to_bbox_center_xyz_m"], 6),
-    )
+    print("[VISION] validation target :", best.get("validation_target", "prim_translation"))
+    print("[VISION] estimate mode     :", best.get("vision_estimate_mode"))
     print(
         "[VISION] best prim delta   :",
         np.round(best["delta_vs_prim_xyz_m"], 6),
         "norm=",
         round(float(best["delta_vs_prim_xyz_norm_m"]), 6),
     )
+    if best.get("delta_vs_prim_bbox_center_xyz_m") is not None:
+        print(
+            "[VISION] best bbox delta   :",
+            np.round(best["delta_vs_prim_bbox_center_xyz_m"], 6),
+            "norm=",
+            round(float(best["delta_vs_prim_bbox_center_norm_m"]), 6),
+        )
+    if best.get("recommended_world_offset_to_bbox_center_xyz_m") is not None:
+        print(
+            "[VISION] best bbox offset  :",
+            np.round(best["recommended_world_offset_to_bbox_center_xyz_m"], 6),
+        )
     return best
 
 
@@ -582,9 +700,8 @@ def print_selected_prim_pose():
         print("prim path               :", prim_path)
         try:
             xyz, rpy, quat = get_world_xyz_rpy(prim_path, degrees=True)
-            bbox = get_world_bbox_info(prim_path)
         except Exception as exc:
-            print("[ERROR] prim check failed:", exc)
+            print("[ERROR] prim transform check failed:", exc)
             reports.append(
                 {
                     "prim_path": prim_path,
@@ -594,25 +711,35 @@ def print_selected_prim_pose():
             print("=" * 80)
             continue
 
+        bbox = None
+        bbox_error = None
+        try:
+            bbox = get_world_bbox_info(prim_path)
+        except Exception as exc:
+            bbox_error = str(exc)
+            print("[WARN] bbox check failed :", exc)
+
         print(f"world xyz [m]           : x={xyz[0]:.6f}, y={xyz[1]:.6f}, z={xyz[2]:.6f}")
         print(f"world rpy [deg]         : roll={rpy[0]:.6f}, pitch={rpy[1]:.6f}, yaw={rpy[2]:.6f}")
         print(f"quat wxyz               : w={quat[0]:.6f}, x={quat[1]:.6f}, y={quat[2]:.6f}, z={quat[3]:.6f}")
-        print("bbox center world [m]   :", np.round(bbox["bbox_center"], 6))
-        print("bbox min world [m]      :", np.round(bbox["bbox_min"], 6))
-        print("bbox max world [m]      :", np.round(bbox["bbox_max"], 6))
-        print("bbox size [m]           :", np.round(bbox["bbox_size"], 6))
-        print("bbox bottom z [m]       :", round(bbox["bottom_z"], 6))
+        if bbox is not None:
+            print("bbox center world [m]   :", np.round(bbox["bbox_center"], 6))
+            print("bbox min world [m]      :", np.round(bbox["bbox_min"], 6))
+            print("bbox max world [m]      :", np.round(bbox["bbox_max"], 6))
+            print("bbox size [m]           :", np.round(bbox["bbox_size"], 6))
+            print("bbox bottom z [m]       :", round(bbox["bottom_z"], 6))
         comparison = print_vision_comparison(prim_path, xyz, bbox)
         report = {
             "prim_path": prim_path,
             "prim_world_xyz_m": _list3(xyz),
             "prim_world_rpy_deg": _list3(rpy),
             "prim_quat_wxyz": _list3(quat[:3]) + [float(quat[3])],
-            "bbox_center_world_xyz_m": _list3(bbox["bbox_center"]),
-            "bbox_min_world_xyz_m": _list3(bbox["bbox_min"]),
-            "bbox_max_world_xyz_m": _list3(bbox["bbox_max"]),
-            "bbox_size_m": _list3(bbox["bbox_size"]),
-            "bbox_bottom_z_m": float(bbox["bottom_z"]),
+            "bbox_center_world_xyz_m": _list3(bbox["bbox_center"]) if bbox is not None else None,
+            "bbox_min_world_xyz_m": _list3(bbox["bbox_min"]) if bbox is not None else None,
+            "bbox_max_world_xyz_m": _list3(bbox["bbox_max"]) if bbox is not None else None,
+            "bbox_size_m": _list3(bbox["bbox_size"]) if bbox is not None else None,
+            "bbox_bottom_z_m": float(bbox["bottom_z"]) if bbox is not None else None,
+            "bbox_error": bbox_error,
             "vision_comparison": comparison,
         }
 
@@ -701,6 +828,8 @@ def summarize_report(report_path_text):
         print("[REPORT] vision status:", payload.get("vision_result_status"))
     if "vision_detection_count" in payload:
         print("[REPORT] vision detections:", payload.get("vision_detection_count"))
+    if "vision_estimate_mode" in payload:
+        print("[REPORT] estimate mode:", payload.get("vision_estimate_mode"))
 
     if status == "stage_unavailable":
         print("[REPORT] note   : this is not an active-stage comparison result.")
@@ -729,16 +858,53 @@ def summarize_report(report_path_text):
         return 1
 
     print("[REPORT] best prim :", best.get("prim_path"))
+    print("[REPORT] target    :", best.get("validation_target", "prim_translation"))
+    print("[REPORT] mode      :", best.get("vision_estimate_mode"))
     print("[REPORT] label/conf:", best.get("vision_label"), best.get("vision_confidence"))
     print("[REPORT] predicted :", np.round(best.get("predicted_world_xyz_m"), 6))
-    print("[REPORT] bbox ctr  :", np.round(best.get("prim_bbox_center_world_xyz_m"), 6))
-    print(
-        "[REPORT] delta     :",
-        np.round(best.get("delta_vs_prim_bbox_center_xyz_m"), 6),
-        "norm=",
-        round(float(best.get("delta_vs_prim_bbox_center_norm_m")), 6),
-    )
-    print("[REPORT] offset    :", np.round(best.get("recommended_world_offset_to_bbox_center_xyz_m"), 6))
+    if best.get("predicted_world_xyz_m_calibrated") is not None:
+        print("[REPORT] calib pred:", np.round(best.get("predicted_world_xyz_m_calibrated"), 6))
+    print("[REPORT] prim xyz  :", np.round(best.get("prim_world_xyz_m"), 6))
+    if best.get("camera_pose_world_calibrated_from_reference_xyz_m") is not None:
+        print(
+            "[REPORT] calib cam :",
+            np.round(best.get("camera_pose_world_calibrated_from_reference_xyz_m"), 6),
+        )
+    if best.get("camera_to_world_translation_delta_m") is not None:
+        print("[REPORT] cam delta :", np.round(best.get("camera_to_world_translation_delta_m"), 6))
+    if best.get("max_world_z_m") is not None:
+        print("[REPORT] max z     :", best.get("max_world_z_m"))
+    if best.get("surface_slice_point_count") is not None:
+        print("[REPORT] slice pts :", best.get("surface_slice_point_count"))
+    if best.get("prim_bbox_center_world_xyz_m") is not None:
+        print("[REPORT] bbox ctr  :", np.round(best.get("prim_bbox_center_world_xyz_m"), 6))
+    if best.get("delta_vs_prim_xyz_m") is not None:
+        print(
+            "[REPORT] prim delta:",
+            np.round(best.get("delta_vs_prim_xyz_m"), 6),
+            "norm=",
+            round(float(best.get("delta_vs_prim_xyz_norm_m")), 6),
+        )
+    if best.get("delta_vs_prim_xyz_m_calibrated") is not None:
+        print(
+            "[REPORT] calib delta:",
+            np.round(best.get("delta_vs_prim_xyz_m_calibrated"), 6),
+            "norm=",
+            round(float(best.get("delta_vs_prim_xyz_norm_m_calibrated")), 6),
+        )
+    if best.get("delta_vs_prim_bbox_center_xyz_m") is not None:
+        print(
+            "[REPORT] bbox delta:",
+            np.round(best.get("delta_vs_prim_bbox_center_xyz_m"), 6),
+            "norm=",
+            round(float(best.get("delta_vs_prim_bbox_center_norm_m")), 6),
+        )
+    print("[REPORT] prim offset:", np.round(best.get("recommended_world_offset_to_prim_xyz_m"), 6))
+    if best.get("recommended_world_offset_to_prim_xyz_m_calibrated") is not None:
+        print(
+            "[REPORT] calib off :",
+            np.round(best.get("recommended_world_offset_to_prim_xyz_m_calibrated"), 6),
+        )
     return 0
 
 

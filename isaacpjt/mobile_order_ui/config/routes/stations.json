@@ -21,9 +21,9 @@
   },
   "objects": {
     "object_1": {
-      "name": "물체 1",
-      "display_name": "물체 1",
-      "vision_text": "물체 1",
+      "name": "pencil case",
+      "display_name": "pencil case",
+      "vision_text": "pencil case",
       "approach_station_id": "station_1",
       "position": {
         "x": -2.599,
