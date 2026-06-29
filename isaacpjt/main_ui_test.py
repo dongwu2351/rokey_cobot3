@@ -23,6 +23,7 @@ import uuid
 import rclpy
 from rclpy.utilities import remove_ros_args
 from std_msgs.msg import String
+from geometry_msgs.msg import Twist
 
 from navigation import AmrGoal, AmrNavigationResult, AmrNavigator
 
@@ -43,6 +44,19 @@ PICK_LIFT_JOINTS_DEG = [0.0, 0.0, 90.0, 0.0, 90.0, 0.0]
 PICK_TRANSFER_JOINTS_DEG = [180.0, 60.0, 60.0, 0.0, 60.0, 90.0]
 RELEASE_GRIPPER_WIDTH_MM = 110.0
 HOME_FINE_DISTANCE_M = 0.0
+
+# 피킹/트렁크 적재 완료 후 초기 위치로 복귀하기 전에,
+# 선반/트레이 간섭을 피하기 위해 AMR 기준 뒤로 살짝 빠지는 거리.
+PRE_HOME_BACKUP_DISTANCE_M = 3.50
+PRE_HOME_BACKUP_SPEED_MPS = 0.30
+PRE_HOME_BACKUP_PERIOD_SEC = 0.05
+PRE_HOME_BACKUP_CMD_VEL_TOPIC = "/cmd_vel"
+
+# 후진 완료 후, 초기 위치 복귀 Nav2 goal을 보내기 전에
+# AMR 기준 오른쪽으로 90도 회전해서 트레이가 선반에 걸리지 않게 한다.
+# ROS/Nav2 yaw 기준 오른쪽/시계방향 회전은 보통 -90도이다.
+PRE_HOME_RIGHT_TURN_DEG = -90.0
+
 HOME_RECOVERY_TURN_DEG = 180.0
 MAX_HOME_RECOVERY_ATTEMPTS = 1
 RETURN_HOME_COMMAND = "return_home"
@@ -506,6 +520,14 @@ class UiOrderNavigator(AmrNavigator):
         self.last_ui_state: str | None = None
         self.completed_orders = 0
         self.pick_timer = None
+        self.backup_timer = None
+        self.backup_started_at: float | None = None
+        self.backup_duration_sec = 0.0
+        self.cmd_vel_pub = self.create_publisher(
+            Twist,
+            PRE_HOME_BACKUP_CMD_VEL_TOPIC,
+            10,
+        )
 
         self.order_sub = self.create_subscription(
             String,
@@ -951,7 +973,160 @@ class UiOrderNavigator(AmrNavigator):
         self.active_pick_command = None
         self.active_pick_command_index = 0
         self.active_step_index += 1
+
+        if self._should_backup_before_home():
+            self._start_pre_home_backup()
+            return
+
         self._start_next_route_step()
+
+    def _should_backup_before_home(self) -> bool:
+        """Return True when the next route step is the return-home move."""
+        if self.active_order is None:
+            return False
+
+        if self.active_step_index >= len(self.active_steps):
+            return False
+
+        next_step = self.active_steps[self.active_step_index]
+        return is_home_step(next_step)
+
+    def _publish_backup_twist(self, linear_x: float) -> None:
+        twist = Twist()
+        twist.linear.x = float(linear_x)
+        twist.angular.z = 0.0
+        self.cmd_vel_pub.publish(twist)
+
+    def _stop_backup_motion(self) -> None:
+        self._publish_backup_twist(0.0)
+
+    def _start_pre_home_backup(self) -> None:
+        """Move backward a short distance before rotating/navigating home."""
+        if self.active_order is None:
+            return
+
+        self._cancel_backup_timer(stop=False)
+
+        distance_m = max(0.0, float(PRE_HOME_BACKUP_DISTANCE_M))
+        speed_mps = max(0.01, abs(float(PRE_HOME_BACKUP_SPEED_MPS)))
+        self.backup_duration_sec = distance_m / speed_mps
+        self.backup_started_at = time.monotonic()
+        self.state = "BACKING_AWAY_BEFORE_HOME"
+
+        next_step = self.active_steps[self.active_step_index]
+        self._write_order_status(
+            self.active_order,
+            state="returning_home",
+            message=(
+                f"초기 위치 복귀 전 선반과 트레이 간섭을 피하기 위해 "
+                f"{distance_m:.2f} m 후진합니다."
+            ),
+            product_name=order_product_name(self.active_order),
+            backup_distance_m=distance_m,
+            backup_speed_mps=speed_mps,
+            route_step=status_step_summary(
+                next_step,
+                self.active_step_index,
+                len(self.active_steps),
+            ),
+        )
+        self.get_logger().info(
+            f"pre-home backup: {distance_m:.2f} m backward at {speed_mps:.2f} m/s"
+        )
+
+        # 첫 명령을 즉시 한 번 보내고, 이후 timer로 유지한다.
+        self._publish_backup_twist(-speed_mps)
+        self.backup_timer = self.create_timer(
+            PRE_HOME_BACKUP_PERIOD_SEC,
+            self._pre_home_backup_timer_callback,
+        )
+
+    def _pre_home_backup_timer_callback(self) -> None:
+        if self.active_order is None:
+            self._cancel_backup_timer(stop=True)
+            return
+
+        if self.backup_started_at is None:
+            self._cancel_backup_timer(stop=True)
+            self._start_next_route_step()
+            return
+
+        elapsed = time.monotonic() - self.backup_started_at
+        if elapsed < self.backup_duration_sec:
+            self._publish_backup_twist(-abs(float(PRE_HOME_BACKUP_SPEED_MPS)))
+            return
+
+        self._cancel_backup_timer(stop=True)
+        self.get_logger().info(
+            f"pre-home backup done: {PRE_HOME_BACKUP_DISTANCE_M:.2f} m"
+        )
+        self._start_pre_home_right_turn()
+
+    def _start_pre_home_right_turn(self) -> None:
+        """Rotate right before sending the return-home Nav2 goal."""
+        if self.active_order is None:
+            return
+
+        if self.active_step_index >= len(self.active_steps):
+            self._start_next_route_step()
+            return
+
+        next_step = self.active_steps[self.active_step_index]
+        self.state = "TURNING_RIGHT_BEFORE_HOME"
+
+        self._write_order_status(
+            self.active_order,
+            state="returning_home",
+            message=(
+                f"후진 완료. 초기 위치 복귀 전 AMR 기준 오른쪽으로 "
+                f"{abs(PRE_HOME_RIGHT_TURN_DEG):.0f}도 회전합니다."
+            ),
+            product_name=order_product_name(self.active_order),
+            pre_home_right_turn_deg=PRE_HOME_RIGHT_TURN_DEG,
+            route_step=status_step_summary(
+                next_step,
+                self.active_step_index,
+                len(self.active_steps),
+            ),
+        )
+        self.get_logger().info(
+            f"pre-home right turn: {PRE_HOME_RIGHT_TURN_DEG:.1f} deg"
+        )
+
+        self.start_yaw_turn(
+            PRE_HOME_RIGHT_TURN_DEG,
+            on_done=self._on_pre_home_right_turn_done,
+        )
+
+    def _on_pre_home_right_turn_done(self, result: AmrNavigationResult) -> None:
+        if self.active_order is None:
+            return
+
+        if not result.success:
+            self._fail_active_order(
+                f"pre-home right turn failed: {result.message}"
+            )
+            return
+
+        self._write_order_status(
+            self.active_order,
+            state="returning_home",
+            message="오른쪽 90도 회전 완료. 초기 위치로 복귀합니다.",
+            product_name=order_product_name(self.active_order),
+        )
+        self.get_logger().info("pre-home right turn done; starting return-home route.")
+        self._start_next_route_step()
+
+    def _cancel_backup_timer(self, *, stop: bool = True) -> None:
+        if self.backup_timer is not None:
+            self.backup_timer.cancel()
+            self.backup_timer = None
+
+        self.backup_started_at = None
+        self.backup_duration_sec = 0.0
+
+        if stop and hasattr(self, "cmd_vel_pub"):
+            self._stop_backup_motion()
 
     def _on_move_done(self, result: AmrNavigationResult) -> None:
         if self.active_order is None:
@@ -1115,6 +1290,7 @@ class UiOrderNavigator(AmrNavigator):
 
     def _reset_active_order(self) -> None:
         self._cancel_pick_timer()
+        self._cancel_backup_timer(stop=True)
         self.active_order = None
         self.active_order_id = None
         self.active_steps = []
@@ -1163,6 +1339,7 @@ class UiOrderNavigator(AmrNavigator):
 
     def cleanup(self) -> None:
         self._cancel_pick_timer()
+        self._cancel_backup_timer(stop=True)
         super().cleanup()
 
 

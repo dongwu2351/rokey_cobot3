@@ -48,6 +48,8 @@ except Exception:
     PhysxSchema = None
 
 from isaacsim.core.api import World
+from isaacsim.core.api.materials.physics_material import PhysicsMaterial
+from isaacsim.core.prims import SingleGeometryPrim
 from isaacsim.robot.manipulators.grippers import ParallelGripper
 from isaacsim.robot.manipulators.manipulators import SingleManipulator
 
@@ -57,6 +59,11 @@ if RMPFLOW_DIR not in sys.path:
     sys.path.insert(0, RMPFLOW_DIR)
 
 from m0609_pick_place_controller import PickPlaceController
+from gripper_width_control import (
+    contact_margin_from_env,
+    effective_gripper_width_m,
+    width_to_close_joint,
+)
 
 
 # -----------------------------------------------------------------------------
@@ -123,11 +130,26 @@ GRIPPER_OPEN = np.array([GRIPPER_OPEN_JOINT_AT_10CM, GRIPPER_OPEN_JOINT_AT_10CM]
 # You can override this globally with COORD_ONLY_CLOSED_JOINT or per ROS command with
 # gripper_close_joint / gripper_width_m. In this gripper model, 0.0 is open and
 # about 0.5 is strongly closed.
-COORD_ONLY_CLOSED_JOINT = float(os.environ.get("COORD_ONLY_CLOSED_JOINT", "0.42"))
 GRIPPER_CLOSE_AT_ZERO_WIDTH = float(os.environ.get("GRIPPER_CLOSE_AT_ZERO_WIDTH", "0.50"))
-GRIPPER_CLOSE_MIN = float(os.environ.get("GRIPPER_CLOSE_MIN", "0.00"))
+GRIPPER_CLOSE_AT_MAX_WIDTH = float(os.environ.get("GRIPPER_CLOSE_AT_MAX_WIDTH", "0.12"))
+GRIPPER_CLOSE_MIN = float(os.environ.get("GRIPPER_CLOSE_MIN", "0.08"))
 GRIPPER_CLOSE_MAX = float(os.environ.get("GRIPPER_CLOSE_MAX", "0.50"))
 GRIPPER_OPEN_WIDTH_M = float(os.environ.get("GRIPPER_OPEN_WIDTH_M", "0.10"))
+GRIPPER_CONTACT_MARGIN_M = contact_margin_from_env(os.environ)
+M0609_TARGET_OBJECT_WIDTH_M = float(os.environ.get("M0609_TARGET_OBJECT_WIDTH_M", "0.075"))
+_DEFAULT_COORD_ONLY_CLOSED_JOINT = width_to_close_joint(
+    M0609_TARGET_OBJECT_WIDTH_M,
+    open_width_m=GRIPPER_OPEN_WIDTH_M,
+    open_joint=GRIPPER_OPEN_JOINT_AT_10CM,
+    close_at_zero_width=GRIPPER_CLOSE_AT_ZERO_WIDTH,
+    close_at_max_width=GRIPPER_CLOSE_AT_MAX_WIDTH,
+    close_min=GRIPPER_CLOSE_MIN,
+    close_max=GRIPPER_CLOSE_MAX,
+    contact_margin_m=GRIPPER_CONTACT_MARGIN_M,
+)
+COORD_ONLY_CLOSED_JOINT = float(
+    os.environ.get("COORD_ONLY_CLOSED_JOINT", f"{_DEFAULT_COORD_ONLY_CLOSED_JOINT:.6f}")
+)
 GRIPPER_CLOSE = np.array([COORD_ONLY_CLOSED_JOINT, COORD_ONLY_CLOSED_JOINT], dtype=float)
 GRIPPER_DELTA = np.array([-0.5, -0.5], dtype=float)
 GRIPPER_COMMAND_HOLD_STEPS = int(os.environ.get("GRIPPER_COMMAND_HOLD_STEPS", "30"))
@@ -202,6 +224,28 @@ RELEASE_OPEN_EVENT = int(os.environ.get("RELEASE_OPEN_EVENT", "7"))
 RELEASE_OPEN_HOLD_STEPS = int(os.environ.get("RELEASE_OPEN_HOLD_STEPS", "60"))
 POST_DROP_SETTLE_STEPS = int(os.environ.get("POST_DROP_SETTLE_STEPS", "45"))
 
+SAFE_GRIP_PHYSICS_ENABLED = os.environ.get("SAFE_GRIP_PHYSICS_ENABLED", "1").lower() in ("1", "true", "yes", "on")
+FINGER_STATIC = float(os.environ.get("FINGER_STATIC", "2.5"))
+FINGER_DYNAMIC = float(os.environ.get("FINGER_DYNAMIC", "2.0"))
+TARGET_STATIC = float(os.environ.get("TARGET_STATIC", "2.0"))
+TARGET_DYNAMIC = float(os.environ.get("TARGET_DYNAMIC", "1.5"))
+CONTACT_RESTITUTION = float(os.environ.get("CONTACT_RESTITUTION", "0.0"))
+M0609_TEDDY_MASS_KG = float(os.environ.get("M0609_TEDDY_MASS_KG", os.environ.get("TEDDY_BEAR_MASS", "0.06")))
+M0609_TEDDY_TARGET_WIDTH_M = float(os.environ.get("M0609_TEDDY_TARGET_WIDTH_M", "0.075"))
+M0609_TEDDY_PROXY_SHRINK_M = float(os.environ.get("M0609_TEDDY_PROXY_SHRINK_M", "0.002"))
+M0609_TEDDY_PROXY_HEIGHT_M = float(os.environ.get("M0609_TEDDY_PROXY_HEIGHT_M", M0609_TEDDY_TARGET_WIDTH_M))
+M0609_TEDDY_TARGET_PRIM_PATHS = [
+    item.strip()
+    for item in os.environ.get(
+        "M0609_TEDDY_TARGET_PRIMS",
+        ",".join(
+            f"/World/Beta_map/warehouse_prj_1/object/teddy_bear/teddy_bear_from_pencil_{index}"
+            for index in range(27, 31)
+        ),
+    ).split(",")
+    if item.strip()
+]
+
 # -----------------------------------------------------------------------------
 # ROS arm joint command support
 # -----------------------------------------------------------------------------
@@ -251,14 +295,52 @@ def gripper_width_to_close_joint(width_m) -> float:
     Approximate model used here:
       - width = GRIPPER_OPEN_WIDTH_M, joint = GRIPPER_OPEN_JOINT_AT_10CM, usually 0.0
       - width = 0.0, joint = GRIPPER_CLOSE_AT_ZERO_WIDTH, usually 0.5
+      - width = GRIPPER_OPEN_WIDTH_M as an object jaw width still closes to
+        GRIPPER_CLOSE_AT_MAX_WIDTH, matching the safe-grip asset example.
+      - GRIPPER_CONTACT_MARGIN_M subtracts a small gap so the fingers close
+        slightly deeper than the measured object width.
     """
-    width = float(width_m)
-    if not np.isfinite(width):
-        raise RuntimeError(f"gripper width must be finite. got={width_m!r}")
-    width = float(np.clip(width, 0.0, max(1e-6, GRIPPER_OPEN_WIDTH_M)))
-    ratio_closed = 1.0 - width / max(1e-6, GRIPPER_OPEN_WIDTH_M)
-    value = GRIPPER_OPEN_JOINT_AT_10CM + ratio_closed * (GRIPPER_CLOSE_AT_ZERO_WIDTH - GRIPPER_OPEN_JOINT_AT_10CM)
-    return float(np.clip(value, GRIPPER_CLOSE_MIN, GRIPPER_CLOSE_MAX))
+    return width_to_close_joint(
+        width_m,
+        open_width_m=GRIPPER_OPEN_WIDTH_M,
+        open_joint=GRIPPER_OPEN_JOINT_AT_10CM,
+        close_at_zero_width=GRIPPER_CLOSE_AT_ZERO_WIDTH,
+        close_at_max_width=GRIPPER_CLOSE_AT_MAX_WIDTH,
+        close_min=GRIPPER_CLOSE_MIN,
+        close_max=GRIPPER_CLOSE_MAX,
+        contact_margin_m=GRIPPER_CONTACT_MARGIN_M,
+    )
+
+
+def gripper_width_status_from_payload(payload: dict) -> dict:
+    direct_value = _first_present(payload, [
+        "gripper_close_joints", "gripper_joint_positions", "gripper_link_values",
+        "gripper_link_joints", "gripper_joints", "gripper_finger_joints",
+        "gripper_close_joint", "close_joint", "closed_joint",
+        "gripper_joint", "gripper_close",
+    ])
+    if direct_value is not None:
+        return {}
+
+    width_m = _first_present(payload, ["gripper_width_m", "gripper_gap_m", "gripper_opening_m"])
+    if width_m is None:
+        width_mm = _first_present(payload, ["gripper_width_mm", "gripper_gap_mm", "gripper_opening_mm"])
+        if width_mm is None:
+            return {}
+        requested_width_m = float(width_mm) / 1000.0
+    else:
+        requested_width_m = float(width_m)
+
+    effective_width = effective_gripper_width_m(
+        requested_width_m,
+        open_width_m=GRIPPER_OPEN_WIDTH_M,
+        contact_margin_m=GRIPPER_CONTACT_MARGIN_M,
+    )
+    return {
+        "requested_gripper_width_m": requested_width_m,
+        "effective_gripper_width_m": effective_width,
+        "gripper_contact_margin_m": GRIPPER_CONTACT_MARGIN_M,
+    }
 
 
 def _parse_gripper_pair(value, label="gripper joints") -> np.ndarray:
@@ -317,12 +399,12 @@ def parse_gripper_close_from_payload(payload: dict):
     width_m = _first_present(payload, ["gripper_width_m", "gripper_gap_m", "gripper_opening_m"])
     if width_m is not None:
         value = gripper_width_to_close_joint(float(width_m))
-        return np.array([value, value], dtype=float), "width_m"
+        return np.array([value, value], dtype=float), "width_m_minus_margin"
 
     width_mm = _first_present(payload, ["gripper_width_mm", "gripper_gap_mm", "gripper_opening_mm"])
     if width_mm is not None:
         value = gripper_width_to_close_joint(float(width_mm) / 1000.0)
-        return np.array([value, value], dtype=float), "width_mm"
+        return np.array([value, value], dtype=float), "width_mm_minus_margin"
 
     return GRIPPER_CLOSE.copy(), "default"
 
@@ -1111,6 +1193,171 @@ def find_prim_path_by_name(root_path: str, name: str):
     return None
 
 
+def _safe_name(text: str) -> str:
+    return "".join(ch if ch.isalnum() else "_" for ch in str(text))[-96:] or "prim"
+
+
+def _apply_physics_material(prim_path: str, material, label: str) -> bool:
+    try:
+        SingleGeometryPrim(
+            prim_path=prim_path,
+            name=f"{label}_{_safe_name(prim_path)}",
+        ).apply_physics_material(material)
+        return True
+    except Exception as exc:
+        print(f"  [SAFE GRIP WARN] material skipped: {prim_path} / {exc}")
+        return False
+
+
+def _xform_scale_product(prim) -> np.ndarray:
+    scale = np.ones(3, dtype=float)
+    try:
+        for op in UsdGeom.Xformable(prim).GetOrderedXformOps():
+            if op.GetOpType() != UsdGeom.XformOp.TypeScale:
+                continue
+            value = op.Get()
+            scale *= np.array([abs(float(value[0])), abs(float(value[1])), abs(float(value[2]))], dtype=float)
+    except Exception:
+        pass
+    return np.maximum(scale, 1.0e-6)
+
+
+def _ensure_teddy_bbox_proxy(root_path: str, material) -> str | None:
+    """Create a simple invisible solid collider sized like the safe-grip teddy."""
+    stage = omni.usd.get_context().get_stage()
+    root = stage.GetPrimAtPath(root_path)
+    if not root.IsValid():
+        return None
+
+    proxy_path = f"{root_path}/grip_bbox_collision_proxy"
+    if stage.GetPrimAtPath(proxy_path).IsValid():
+        stage.RemovePrim(proxy_path)
+
+    world_size = np.array(
+        [
+            max(M0609_TEDDY_TARGET_WIDTH_M - 2.0 * M0609_TEDDY_PROXY_SHRINK_M, 1.0e-4),
+            max(M0609_TEDDY_TARGET_WIDTH_M - 2.0 * M0609_TEDDY_PROXY_SHRINK_M, 1.0e-4),
+            max(M0609_TEDDY_PROXY_HEIGHT_M - 2.0 * M0609_TEDDY_PROXY_SHRINK_M, 1.0e-4),
+        ],
+        dtype=float,
+    )
+    root_scale = _xform_scale_product(root)
+    local_size = world_size / root_scale
+    local_center = np.array(
+        [0.0, 0.0, (M0609_TEDDY_PROXY_HEIGHT_M * 0.5) / root_scale[2]],
+        dtype=float,
+    )
+
+    cube = UsdGeom.Cube.Define(stage, proxy_path)
+    cube.GetSizeAttr().Set(1.0)
+    proxy = cube.GetPrim()
+    xform = UsdGeom.Xformable(proxy)
+    xform.ClearXformOpOrder()
+    xform.AddTranslateOp(precision=UsdGeom.XformOp.PrecisionDouble).Set(
+        Gf.Vec3d(float(local_center[0]), float(local_center[1]), float(local_center[2]))
+    )
+    xform.AddScaleOp(precision=UsdGeom.XformOp.PrecisionDouble).Set(
+        Gf.Vec3d(float(local_size[0]), float(local_size[1]), float(local_size[2]))
+    )
+    if not proxy.HasAPI(UsdPhysics.CollisionAPI):
+        UsdPhysics.CollisionAPI.Apply(proxy)
+    UsdPhysics.CollisionAPI(proxy).CreateCollisionEnabledAttr(True)
+    try:
+        UsdGeom.Imageable(proxy).MakeInvisible()
+    except Exception:
+        pass
+    _apply_physics_material(proxy_path, material, "target_proxy_material")
+    print(
+        f"  [SAFE GRIP] proxy={proxy_path} "
+        f"world_size={_format_np(world_size)} local_size={_format_np(local_size)}"
+    )
+    return proxy_path
+
+
+def configure_safe_grip_physics():
+    if not SAFE_GRIP_PHYSICS_ENABLED:
+        print("  [SAFE GRIP] physics material/proxy setup disabled")
+        return
+
+    print("\n" + "=" * 60)
+    print("[SAFE GRIP] gripper/teddy physics")
+    print("=" * 60)
+
+    finger_material = PhysicsMaterial(
+        prim_path="/World/Physics_Materials/m0609_finger_material",
+        static_friction=FINGER_STATIC,
+        dynamic_friction=FINGER_DYNAMIC,
+        restitution=CONTACT_RESTITUTION,
+    )
+    target_material = PhysicsMaterial(
+        prim_path="/World/Physics_Materials/m0609_teddy_material",
+        static_friction=TARGET_STATIC,
+        dynamic_friction=TARGET_DYNAMIC,
+        restitution=CONTACT_RESTITUTION,
+    )
+
+    for link_name in ("left_inner_finger", "right_inner_finger"):
+        link_path = find_prim_path_by_name(ROBOT_CONTAINER_PRIM_PATH, link_name)
+        if not link_path:
+            print(f"  [SAFE GRIP WARN] gripper link not found: {link_name}")
+            continue
+        if _apply_physics_material(link_path, finger_material, "finger_material"):
+            print(f"  [SAFE GRIP] finger material: {link_path}")
+
+    stage = omni.usd.get_context().get_stage()
+    for root_path in M0609_TEDDY_TARGET_PRIM_PATHS:
+        root = stage.GetPrimAtPath(root_path)
+        if not root.IsValid():
+            print(f"  [SAFE GRIP WARN] teddy target missing: {root_path}")
+            continue
+
+        try:
+            root.SetInstanceable(False)
+        except Exception:
+            pass
+
+        if not root.HasAPI(UsdPhysics.RigidBodyAPI):
+            UsdPhysics.RigidBodyAPI.Apply(root)
+        rb_api = UsdPhysics.RigidBodyAPI(root)
+        rb_api.CreateRigidBodyEnabledAttr(True)
+        rb_api.CreateKinematicEnabledAttr(False)
+        rb_api.CreateVelocityAttr(Gf.Vec3f(0.0, 0.0, 0.0))
+        rb_api.CreateAngularVelocityAttr(Gf.Vec3f(0.0, 0.0, 0.0))
+
+        if not root.HasAPI(UsdPhysics.MassAPI):
+            UsdPhysics.MassAPI.Apply(root)
+        mass_api = UsdPhysics.MassAPI(root)
+        mass_api.CreateMassAttr(float(M0609_TEDDY_MASS_KG))
+        local_scale = _xform_scale_product(root)
+        local_com_z = (M0609_TEDDY_PROXY_HEIGHT_M * 0.5) / max(1.0e-6, float(local_scale[2]))
+        mass_api.CreateCenterOfMassAttr(Gf.Vec3f(0.0, 0.0, float(local_com_z)))
+
+        colliders = 0
+        for child in Usd.PrimRange(root):
+            if str(child.GetPath()) == root_path:
+                continue
+            prim_type = child.GetTypeName()
+            if prim_type not in ("Mesh", "Cube", "Sphere", "Cylinder", "Capsule"):
+                continue
+            if not child.HasAPI(UsdPhysics.CollisionAPI):
+                UsdPhysics.CollisionAPI.Apply(child)
+            UsdPhysics.CollisionAPI(child).CreateCollisionEnabledAttr(True)
+            if prim_type == "Mesh":
+                try:
+                    mesh_collision = UsdPhysics.MeshCollisionAPI.Apply(child)
+                    mesh_collision.CreateApproximationAttr().Set("convexHull")
+                except Exception as exc:
+                    print(f"  [SAFE GRIP WARN] MeshCollisionAPI failed: {child.GetPath()} / {exc}")
+            _apply_physics_material(str(child.GetPath()), target_material, "target_material")
+            colliders += 1
+
+        proxy_path = _ensure_teddy_bbox_proxy(root_path, target_material)
+        print(
+            f"  [SAFE GRIP] teddy={root_path} mass={M0609_TEDDY_MASS_KG:.3f}kg "
+            f"colliders={colliders} proxy={proxy_path}"
+        )
+
+
 def load_scene_usd():
     print("\n" + "=" * 60)
     print("[1.LOAD] integration_first.usd 로드")
@@ -1293,6 +1540,7 @@ class FileCommandInterface:
             if frame not in ("world", "robot_local", "base", "base_link"):
                 raise RuntimeError(f"Unsupported command frame={frame!r}. Use 'world' or 'robot_local'.")
             close_positions, close_source = parse_gripper_close_from_payload(payload)
+            width_status = gripper_width_status_from_payload(payload)
             is_gripper_only = mode in ("gripper_only", "set_gripper", "gripper")
             is_arm_joint_mode = mode in ARM_JOINT_COMMAND_MODES or mode in ARM_JOINT_QUERY_MODES
             is_pick_close_only = mode in PICK_CLOSE_ONLY_MODES
@@ -1317,6 +1565,13 @@ class FileCommandInterface:
                 f"end={_format_np(end) if end is not None else None}, "
                 f"gripper_close={_format_np(close_positions)} ({close_source})"
             )
+            if width_status:
+                print(
+                    "  [GRIPPER WIDTH] requested="
+                    f"{width_status['requested_gripper_width_m'] * 1000.0:.1f}mm, "
+                    f"effective={width_status['effective_gripper_width_m'] * 1000.0:.1f}mm, "
+                    f"margin={width_status['gripper_contact_margin_m'] * 1000.0:.1f}mm"
+                )
             return {
                 "id": command_id,
                 "mode": mode,
@@ -1325,6 +1580,7 @@ class FileCommandInterface:
                 "end": end,
                 "gripper_close": close_positions,
                 "gripper_close_source": close_source,
+                "gripper_width_status": width_status,
                 "raw": payload,
             }
         except Exception as exc:
@@ -1384,6 +1640,9 @@ def main():
         initialize_robot(robot, my_world)
         for _ in range(30):
             my_world.step(render=True)
+        configure_safe_grip_physics()
+        for _ in range(5):
+            my_world.step(render=True)
 
         controller = PickPlaceController(
             name="m0609_coord_only_pick_place_controller",
@@ -1411,6 +1670,11 @@ def main():
         print(f"  EE initial       = {_format_np(ee_pos)}")
         print(f"  EE offset        = {_format_np(EE_OFFSET)}")
         print(f"  closed joint     = {_format_np(GRIPPER_CLOSE)}")
+        print(f"  target width     = {M0609_TARGET_OBJECT_WIDTH_M * 1000.0:.1f} mm")
+        print(f"  gripper margin   = {GRIPPER_CONTACT_MARGIN_M * 1000.0:.1f} mm")
+        print(f"  target friction  = static {TARGET_STATIC:.2f}, dynamic {TARGET_DYNAMIC:.2f}")
+        print(f"  finger friction  = static {FINGER_STATIC:.2f}, dynamic {FINGER_DYNAMIC:.2f}")
+        print(f"  teddy mass       = {M0609_TEDDY_MASS_KG:.3f} kg")
         try:
             arm_status = get_arm_joint_status(robot)
             print(f"  arm joint names  = {arm_status['arm_joint_names']}")
@@ -1541,6 +1805,7 @@ def main():
                             "gripper_close_source": incoming.get("gripper_close_source", "default"),
                             "gripper_hold_steps": hold_steps,
                             "message": "gripper width command applied",
+                            **incoming.get("gripper_width_status", {}),
                             **gripper_status,
                         }
                         for key in (
@@ -1564,6 +1829,7 @@ def main():
                             error=str(exc),
                             gripper_close=np.array(gripper_close_positions, dtype=float).tolist(),
                             gripper_close_source=incoming.get("gripper_close_source", "default"),
+                            **incoming.get("gripper_width_status", {}),
                         )
                     manual_status_hold_until = time.time() + MANUAL_STATUS_HOLD_SEC
                     continue
@@ -1618,6 +1884,7 @@ def main():
                     drop_position_world=placing_position.tolist(),
                     gripper_close=incoming.get("gripper_close", GRIPPER_CLOSE.copy()).tolist(),
                     gripper_close_source=incoming.get("gripper_close_source", "default"),
+                    **incoming.get("gripper_width_status", {}),
                 )
 
             if not my_world.is_playing():
@@ -1707,6 +1974,7 @@ def main():
                     gripper_close_source=None if active_cmd is None else active_cmd.get("gripper_close_source", "default"),
                     current_event=event,
                     message="pick position reached and gripper closed",
+                    **(active_cmd.get("gripper_width_status", {}) if active_cmd is not None else {}),
                     **gripper_status,
                 )
                 active = False
