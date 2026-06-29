@@ -42,6 +42,9 @@ DEFAULT_GRIPPER_COMMAND_TIMEOUT_SEC = 45.0
 PICK_LIFT_JOINTS_DEG = [0.0, 0.0, 90.0, 0.0, 90.0, 0.0]
 PICK_TRANSFER_JOINTS_DEG = [180.0, 60.0, 60.0, 0.0, 60.0, 90.0]
 RELEASE_GRIPPER_WIDTH_MM = 110.0
+HOME_FINE_DISTANCE_M = 0.0
+HOME_RECOVERY_TURN_DEG = 180.0
+MAX_HOME_RECOVERY_ATTEMPTS = 1
 RETURN_HOME_COMMAND = "return_home"
 MANUAL_MOVE_COMMAND = "manual_move"
 HOME_STATION_IDS = {"home", "initial_position"}
@@ -199,7 +202,18 @@ def build_amr_goal_from_step(step: dict[str, Any]) -> AmrGoal:
     goal_data = step.get("goal")
     if not isinstance(goal_data, dict):
         raise ValueError(f"{step_label(step)} move step must contain goal")
-    return build_amr_goal_from_goal_data(goal_data, step_label(step))
+
+    goal = build_amr_goal_from_goal_data(goal_data, step_label(step))
+    role = str(step.get("role", "")).strip()
+    station_id = str(step.get("station_id", "")).strip()
+    has_fine_distance = (
+        "fine_distance_m" in goal_data
+        or "fine_distance" in goal_data
+    )
+    if (role == "return_home" or station_id in HOME_STATION_IDS) and not has_fine_distance:
+        goal.fine_distance = HOME_FINE_DISTANCE_M
+
+    return goal
 
 
 def build_amr_goal_from_order(order: dict[str, Any]) -> AmrGoal:
@@ -230,6 +244,68 @@ def is_home_step(step: dict[str, Any]) -> bool:
     station_id = str(step.get("station_id", "")).strip()
     role = str(step.get("role", "")).strip()
     return station_id in HOME_STATION_IDS or role == "return_home"
+
+
+def home_recovery_attempt(order: dict[str, Any]) -> int:
+    try:
+        return int(order.get("home_recovery_attempt", 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def create_internal_return_home_order(
+    failed_order: dict[str, Any],
+    failed_step: dict[str, Any],
+    reason: str,
+) -> dict[str, Any]:
+    station_id = str(failed_step.get("station_id") or "home")
+    station_name = str(failed_step.get("station_name") or "초기 위치 / 복귀 위치")
+    goal_data = failed_step.get("goal")
+    goal = dict(goal_data) if isinstance(goal_data, dict) else {}
+    goal.setdefault("fine_distance_m", HOME_FINE_DISTANCE_M)
+    attempt = home_recovery_attempt(failed_order) + 1
+
+    try:
+        supersedes_order_id = order_id(failed_order)
+    except ValueError:
+        supersedes_order_id = ""
+
+    route_steps = [
+        {
+            "type": "move",
+            "step_id": f"move_{station_id}_recovery_{attempt}",
+            "role": "return_home",
+            "station_id": station_id,
+            "station_name": station_name,
+            "goal": goal,
+        }
+    ]
+
+    return {
+        "order_id": make_command_id("return_home_recovery"),
+        "created_at": datetime.now().isoformat(timespec="seconds"),
+        "state": "queued",
+        "command": RETURN_HOME_COMMAND,
+        "cancel_previous": True,
+        "home_recovery_attempt": attempt,
+        "supersedes_order_id": supersedes_order_id,
+        "recovery_reason": reason,
+        "customer": {
+            "delivery_station": station_id,
+        },
+        "items": [],
+        "total_quantity": 0,
+        "total_price": 0,
+        "task": {
+            "cancel_previous": True,
+            "nav_goal": goal,
+            "route_plan": {
+                "start_station_id": station_id,
+                "return_station_id": station_id,
+                "steps": route_steps,
+            },
+        },
+    }
 
 
 def is_object_approach_step(step: dict[str, Any]) -> bool:
@@ -425,6 +501,7 @@ class UiOrderNavigator(AmrNavigator):
         self.active_pick_sequence: list[dict[str, Any]] = []
         self.active_pick_command: dict[str, Any] | None = None
         self.active_pick_command_index = 0
+        self.pending_home_recovery_order: dict[str, Any] | None = None
         self.last_polled_modified_ns: int | None = None
         self.last_ui_state: str | None = None
         self.completed_orders = 0
@@ -881,11 +958,84 @@ class UiOrderNavigator(AmrNavigator):
             return
 
         if not result.success:
+            if self._can_attempt_home_recovery():
+                self._start_home_recovery(result.message)
+                return
             self._fail_active_order(result.message)
             return
 
         self.active_step_index += 1
         self._start_next_route_step()
+
+    def _can_attempt_home_recovery(self) -> bool:
+        if self.active_order is None or self.active_step is None:
+            return False
+        if not is_home_step(self.active_step):
+            return False
+        return home_recovery_attempt(self.active_order) < MAX_HOME_RECOVERY_ATTEMPTS
+
+    def _start_home_recovery(self, reason: str) -> None:
+        if self.active_order is None or self.active_step is None:
+            return
+
+        recovery_order = create_internal_return_home_order(
+            self.active_order,
+            self.active_step,
+            reason,
+        )
+        self.pending_home_recovery_order = recovery_order
+        self._write_order_status(
+            self.active_order,
+            state="returning_home",
+            message=(
+                "초기 위치 복귀가 실패하여 180도 회전 후 "
+                "UI 초기 위치 복귀 신호로 재시도합니다."
+            ),
+            product_name=order_product_name(self.active_order),
+            recovery_reason=reason,
+            recovery_turn_deg=HOME_RECOVERY_TURN_DEG,
+            recovery_order_id=recovery_order.get("order_id"),
+        )
+        self.get_logger().warning(
+            "home navigation failed; starting recovery turn before "
+            f"return_home retry: {reason}"
+        )
+        self.start_yaw_turn(
+            HOME_RECOVERY_TURN_DEG,
+            on_done=self._on_home_recovery_turn_done,
+        )
+
+    def _on_home_recovery_turn_done(self, result: AmrNavigationResult) -> None:
+        if self.active_order is None:
+            return
+
+        if not result.success:
+            self._fail_active_order(
+                f"home recovery turn failed: {result.message}"
+            )
+            return
+
+        recovery_order = self.pending_home_recovery_order
+        if recovery_order is None:
+            self._fail_active_order("home recovery order was not prepared")
+            return
+
+        previous_order = self.active_order
+        recovery_order_id = order_id(recovery_order)
+        self._write_order_status(
+            previous_order,
+            state="returning_home",
+            message="180도 회전 완료. UI 초기 위치 복귀 신호로 재시도합니다.",
+            product_name=order_product_name(previous_order),
+            recovery_order_id=recovery_order_id,
+        )
+        self.get_logger().warning(
+            f"queueing internal return_home recovery order: {recovery_order_id}"
+        )
+        self._reset_active_order()
+        self.seen_order_ids.add(recovery_order_id)
+        self.pending_orders.appendleft(recovery_order)
+        self.start_next_order_if_idle()
 
     def _mirror_navigation_status(self) -> None:
         if (
@@ -973,6 +1123,7 @@ class UiOrderNavigator(AmrNavigator):
         self.active_pick_sequence = []
         self.active_pick_command = None
         self.active_pick_command_index = 0
+        self.pending_home_recovery_order = None
         self.last_ui_state = None
 
     def _write_order_status(

@@ -25,6 +25,7 @@ M0609_COMMAND_FILE = Path("/tmp/m0609_pick_load_command.json")
 DEFAULT_STATION_ID = "station_1"
 DEFAULT_HOME_STATION_ID = "home"
 DEFAULT_OBJECT_CATEGORY = "피킹 대상"
+HOME_FINE_DISTANCE_M = 0.0
 RETURN_HOME_COMMAND = "return_home"
 MANUAL_CONTROL_SCRIPT = BASE_DIR / "manual_control_publish.py"
 
@@ -305,6 +306,12 @@ def station_goal(station_id: str) -> dict[str, Any]:
         raise ValueError(f"{station_id} goal 형식이 올바르지 않습니다.")
 
     return normalize_goal(goal, station_id)
+
+
+def return_home_goal(station_id: str = DEFAULT_HOME_STATION_ID) -> dict[str, Any]:
+    goal = station_goal(station_id)
+    goal.setdefault("fine_distance_m", HOME_FINE_DISTANCE_M)
+    return goal
 
 
 def station_display_name(station_id: str) -> str:
@@ -609,7 +616,7 @@ def create_order(
             "role": "return_home",
             "station_id": return_station_id,
             "station_name": station_display_name(return_station_id),
-            "goal": station_goal(return_station_id),
+            "goal": return_home_goal(return_station_id),
         }
     )
 
@@ -653,7 +660,7 @@ def create_order(
 def create_return_home_order(
     station_id: str = DEFAULT_HOME_STATION_ID,
 ) -> dict[str, Any]:
-    home_goal = station_goal(station_id)
+    home_goal = return_home_goal(station_id)
     home_name = station_display_name(station_id)
     route_steps = [
         {

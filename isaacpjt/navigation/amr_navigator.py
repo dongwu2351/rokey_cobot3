@@ -51,6 +51,7 @@ MAX_ANGULAR_SPEED = 0.70
 MEDIUM_ANGULAR_SPEED = 0.35
 MIN_ANGULAR_SPEED = 0.15
 YAW_TOLERANCE_DEG = 1.0
+NAV2_NEAR_GOAL_SUCCESS_TOLERANCE = 0.20
 
 FINE_LINEAR_SPEED = 0.10
 STALL_TIMEOUT_SEC = 2.0
@@ -165,6 +166,7 @@ class AmrNavigator(Node):
         self.latest_amcl_x: float | None = None
         self.latest_amcl_y: float | None = None
         self.latest_amcl_yaw: float | None = None
+        self.last_nav_distance_remaining: float | None = None
         self.approach_start_x: float | None = None
         self.approach_start_y: float | None = None
         self.last_progress_distance = 0.0
@@ -181,6 +183,7 @@ class AmrNavigator(Node):
         self.goal = goal or AmrGoal()
         self.done_callback = on_done
         self.result_reported = False
+        self.last_nav_distance_remaining = None
         self.target_align_yaw = math.radians(self._resolved_align_yaw_deg())
 
         self.get_logger().info(
@@ -252,6 +255,39 @@ class AmrNavigator(Node):
             return float(self.goal.goal_yaw_deg)
         return float(self.goal.align_yaw_deg)
 
+    def start_yaw_turn(
+        self,
+        delta_yaw_deg: float,
+        on_done: AmrDoneCallback | None = None,
+    ) -> None:
+        """Rotate in place by delta_yaw_deg using the existing yaw align loop."""
+        self.navigation_run_id += 1
+        self.goal = AmrGoal(
+            align_frame=self.goal.align_frame,
+            base_frame=self.goal.base_frame,
+            use_odom_yaw_fallback=self.goal.use_odom_yaw_fallback,
+        )
+        self.done_callback = on_done
+        self.result_reported = False
+        self.last_nav_distance_remaining = None
+
+        current_yaw = self.get_current_yaw()
+        if current_yaw is None:
+            self._complete(False, "current yaw is unavailable before recovery turn")
+            return
+
+        target_yaw = normalize_angle(current_yaw + math.radians(delta_yaw_deg))
+        self.goal.goal_yaw_deg = math.degrees(target_yaw)
+        self.goal.align_yaw_deg = math.degrees(target_yaw)
+        self.target_align_yaw = target_yaw
+
+        self.get_logger().warning(
+            f"starting recovery yaw turn: delta={delta_yaw_deg:.1f} deg, "
+            f"target={math.degrees(target_yaw):.1f} deg"
+        )
+        self.state = "ALIGNING_FINAL"
+        self._restart_control_timer()
+
     def _is_current_navigation_run(self, run_id: int | None) -> bool:
         return run_id is None or run_id == self.navigation_run_id
 
@@ -301,8 +337,15 @@ class AmrNavigator(Node):
             return
 
         distance = feedback_msg.feedback.distance_remaining
+        self.last_nav_distance_remaining = float(distance)
+        pose_distance = self._distance_to_goal_from_pose()
+        pose_note = (
+            f"; pose distance to goal: {pose_distance:.3f} m"
+            if pose_distance is not None
+            else "; pose distance to goal: unavailable"
+        )
         self.get_logger().info(
-            f"Nav2 remaining distance: {distance:.3f} m",
+            f"Nav2 feedback distance_remaining: {distance:.3f} m{pose_note}",
             throttle_duration_sec=1.0,
         )
 
@@ -317,14 +360,71 @@ class AmrNavigator(Node):
             return
 
         if wrapped_result.status != GoalStatus.STATUS_SUCCEEDED:
+            if self._nav2_result_is_close_enough_to_goal(wrapped_result.status):
+                self.get_logger().warning(
+                    "Nav2 reported status "
+                    f"{wrapped_result.status}, but the robot is already "
+                    "close enough to the requested goal; continuing to yaw alignment."
+                )
+                self._start_post_nav_alignment()
+                return
             self._complete(False, f"Nav2 failed with status: {wrapped_result.status}")
             return
 
+        self._start_post_nav_alignment()
+
+    def _start_post_nav_alignment(self) -> None:
         self.get_logger().info("Nav2 destination reached.")
         self.stop_robot()
 
         self.state = "WAITING_BEFORE_ALIGN"
         self.delay_timer = self.create_timer(1.0, self.start_alignment_once)
+
+    def _nav2_result_is_close_enough_to_goal(self, status: int) -> bool:
+        if status != GoalStatus.STATUS_ABORTED:
+            return False
+
+        distance_to_goal = self._distance_to_goal_from_pose()
+        if distance_to_goal is None:
+            if (
+                self.last_nav_distance_remaining is not None
+                and self.last_nav_distance_remaining <= 0.05
+            ):
+                self.get_logger().warning(
+                    "Nav2 aborted with distance_remaining near zero, but no "
+                    "current pose was available for goal-distance validation; "
+                    "treating the navigation as failed."
+                )
+            return False
+
+        if distance_to_goal <= NAV2_NEAR_GOAL_SUCCESS_TOLERANCE:
+            self.get_logger().warning(
+                f"current pose is {distance_to_goal:.3f} m from goal after "
+                f"Nav2 status {status}; treating destination as reached"
+            )
+            return True
+
+        if (
+            self.last_nav_distance_remaining is not None
+            and self.last_nav_distance_remaining <= 0.05
+        ):
+            self.get_logger().warning(
+                "Nav2 aborted with distance_remaining near zero, but current "
+                f"pose is {distance_to_goal:.3f} m from the goal; treating the "
+                "navigation as failed."
+            )
+
+        return False
+
+    def _distance_to_goal_from_pose(self) -> float | None:
+        position = self._get_position_in_frame(self.goal.goal_frame)
+        if position is None:
+            return None
+
+        return math.hypot(
+            position[0] - self.goal.goal_x,
+            position[1] - self.goal.goal_y,
+        )
 
     def _cancel_goal_handle(self, goal_handle) -> None:
         if goal_handle is None:
@@ -623,11 +723,46 @@ class AmrNavigator(Node):
             return self.latest_amcl_x, self.latest_amcl_y
         return None
 
+    def _get_position_in_frame(self, frame: str) -> tuple[float, float] | None:
+        normalized_frame = frame.strip().lstrip("/")
+
+        if normalized_frame == "map":
+            if self.latest_amcl_x is not None and self.latest_amcl_y is not None:
+                return self.latest_amcl_x, self.latest_amcl_y
+            return self._lookup_current_position(frame)
+
+        if normalized_frame == "odom":
+            if self.latest_odom_x is not None and self.latest_odom_y is not None:
+                return self.latest_odom_x, self.latest_odom_y
+            return self._lookup_current_position(frame)
+
+        return self._lookup_current_position(frame) or self._get_fallback_position()
+
+    def _lookup_current_position(self, frame: str) -> tuple[float, float] | None:
+        try:
+            transform = self.tf_buffer.lookup_transform(
+                frame,
+                self.goal.base_frame,
+                Time(),
+                timeout=Duration(seconds=0.01),
+            )
+        except TransformException:
+            return None
+
+        return (
+            transform.transform.translation.x,
+            transform.transform.translation.y,
+        )
+
     def start_approach_once(self) -> None:
         if self.state != "WAITING_BEFORE_APPROACH":
             return
 
         self._cancel_delay_timer()
+
+        if self.goal.fine_distance <= 0.0:
+            self.complete_approach(0.0, "fine approach disabled")
+            return
 
         position = self._get_fallback_position()
         if position is None:
