@@ -14,6 +14,7 @@ import argparse
 from collections import deque
 from datetime import datetime
 import json
+import math
 import os
 from pathlib import Path
 import time
@@ -35,15 +36,68 @@ DEFAULT_M0609_COMMAND_FILE = Path("/tmp/m0609_pick_load_command.json")
 DEFAULT_M0609_STATUS_FILE = Path("/tmp/m0609_pick_load_status.json")
 DEFAULT_ORDER_TOPIC = "/order_request"
 DEFAULT_VISION_REQUEST_TOPIC = "/vision_request"
+DEFAULT_VISION_COMPARE_CLASSES = [
+    item.strip()
+    for item in os.environ.get("VISION_COMPARE_CLASSES", "box").split(",")
+    if item.strip()
+]
+DEFAULT_VISION_COMPARE_CAMERA_POSE_SOURCE = os.environ.get(
+    "VISION_COMPARE_CAMERA_POSE_SOURCE",
+    "auto",
+)
+DEFAULT_VISION_COMPARE_TIMEOUT_SEC = float(
+    os.environ.get("VISION_COMPARE_TIMEOUT_SEC", "8.0")
+)
+DEFAULT_VISION_COMPARE_WARMUP_SEC = float(
+    os.environ.get("VISION_COMPARE_WARMUP_SEC", "0.5")
+)
+DEFAULT_VISION_COMPARE_LOOKUP_TIMEOUT_SEC = float(
+    os.environ.get("VISION_COMPARE_LOOKUP_TIMEOUT_SEC", "0.3")
+)
+DEFAULT_VISION_DEBUG_REPORT = os.environ.get("VISION_DEBUG_REPORT", "1").strip().lower() not in {
+    "0",
+    "false",
+    "no",
+    "off",
+}
 DEFAULT_PICK_DELAY_SEC = 1.0
 DEFAULT_M0609_POLL_SEC = 0.20
 DEFAULT_PICK_CLOSE_TIMEOUT_SEC = 180.0
 DEFAULT_JOINT_COMMAND_TIMEOUT_SEC = 90.0
+DEFAULT_MOVE_ONLY_TIMEOUT_SEC = 120.0
+DEFAULT_RETURN_MOVE_MAX_STEPS = int(
+    os.environ.get("M0609_RETURN_MOVE_MAX_STEPS", "2400")
+)
 DEFAULT_GRIPPER_COMMAND_TIMEOUT_SEC = 45.0
+DEFAULT_WAITING_COMMAND_DONE_GRACE_SEC = float(
+    os.environ.get("M0609_WAITING_COMMAND_DONE_GRACE_SEC", "2.0")
+)
 PICK_LIFT_JOINTS_DEG = [0.0, 0.0, 90.0, 0.0, 90.0, 0.0]
 PICK_TRANSFER_JOINTS_DEG = [180.0, 60.0, 60.0, 0.0, 60.0, 90.0]
+PICK_RETURN_JOINTS_DEG = PICK_LIFT_JOINTS_DEG
 RELEASE_GRIPPER_WIDTH_MM = 110.0
 HOME_FINE_DISTANCE_M = 0.0
+PICK_GRIPPER_CONTACT_MARGIN_M = float(
+    os.environ.get("PICK_GRIPPER_CONTACT_MARGIN_M", "0.010")
+)
+
+# 교안 방식 반영:
+# M0609 쪽 PickPlaceController가 pick -> grip -> lift -> place -> release를
+# 한 번의 coord_only 명령 안에서 연속 처리하게 한다.
+DEFAULT_PICK_PLACE_TIMEOUT_SEC = float(
+    os.environ.get("DEFAULT_PICK_PLACE_TIMEOUT_SEC", "300.0")
+)
+PICK_PLACE_GRIPPER_CLOSE_JOINT = float(
+    os.environ.get("PICK_PLACE_GRIPPER_CLOSE_JOINT", "0.58")
+)
+
+# tray drop 좌표는 다음 순서로 사용한다.
+# 1) pick step 내부 tray_drop / tray_drop_position / placing_position 등
+# 2) 환경변수 M0609_TRAY_DROP_POSITION="x,y,z"
+M0609_TRAY_DROP_POSITION_ENV = os.environ.get(
+    "M0609_TRAY_DROP_POSITION",
+    "-3.964184293248447,10.206731773423284,0.20691299306309352",
+).strip()
 
 # 피킹/트렁크 적재 완료 후 초기 위치로 복귀하기 전에,
 # 선반/트레이 간섭을 피하기 위해 AMR 기준 뒤로 살짝 빠지는 거리.
@@ -164,6 +218,143 @@ def gripper_width_m_from_step(step: dict[str, Any]) -> float:
         return float(pick_target["gripper_width_m"])
 
     return 0.05
+
+
+def pick_close_width_m_from_step(step: dict[str, Any]) -> tuple[float, float]:
+    object_width_m = gripper_width_m_from_step(step)
+    close_width_m = max(0.0, object_width_m - PICK_GRIPPER_CONTACT_MARGIN_M)
+    return object_width_m, close_width_m
+
+
+def _vec3_from_any(value: Any, label: str) -> list[float]:
+    """Parse xyz from dict/list/tuple/string."""
+    if isinstance(value, dict):
+        return [
+            _float_from_dict(value, "x", label),
+            _float_from_dict(value, "y", label),
+            _float_from_dict(value, "z", label),
+        ]
+
+    if isinstance(value, (list, tuple)) and len(value) == 3:
+        return [float(value[0]), float(value[1]), float(value[2])]
+
+    if isinstance(value, str):
+        raw = (
+            value.strip()
+            .replace("[", "")
+            .replace("]", "")
+            .replace("(", "")
+            .replace(")", "")
+            .replace(";", ",")
+            .replace(" ", ",")
+        )
+        parts = [part for part in raw.split(",") if part]
+        if len(parts) == 3:
+            return [float(parts[0]), float(parts[1]), float(parts[2])]
+
+    raise ValueError(f"{label} must be xyz dict/list/string")
+
+
+def _vec3_from_any_with_default_z(
+    value: Any,
+    label: str,
+    default_z: float,
+) -> list[float]:
+    """Parse xyz, allowing dict/list/string xy and filling z from default_z."""
+    if isinstance(value, dict):
+        return [
+            _float_from_dict(value, "x", label),
+            _float_from_dict(value, "y", label),
+            float(value.get("z", default_z)),
+        ]
+
+    if isinstance(value, (list, tuple)) and len(value) in {2, 3}:
+        z_value = value[2] if len(value) == 3 else default_z
+        return [float(value[0]), float(value[1]), float(z_value)]
+
+    if isinstance(value, str):
+        raw = (
+            value.strip()
+            .replace("[", "")
+            .replace("]", "")
+            .replace("(", "")
+            .replace(")", "")
+            .replace(";", ",")
+            .replace(" ", ",")
+        )
+        parts = [part for part in raw.split(",") if part]
+        if len(parts) in {2, 3}:
+            z_value = parts[2] if len(parts) == 3 else default_z
+            return [float(parts[0]), float(parts[1]), float(z_value)]
+
+    raise ValueError(f"{label} must be xy/xyz dict/list/string")
+
+
+def tray_drop_position_from_step(step: dict[str, Any]) -> list[float]:
+    """Return tray/drop position for one continuous PickPlaceController command.
+
+    This intentionally does not change AMR movements. It only supplies the
+    placing_position for the M0609 PickPlaceController-style command.
+    """
+    keys = (
+        "tray_drop_position",
+        "tray_drop",
+        "drop_position",
+        "placing_position",
+        "place_position",
+        "goal_position",
+        "end",
+    )
+
+    candidates: list[tuple[dict[str, Any], str]] = [(step, "pick step")]
+    pick_target = step.get("pick_target")
+    if isinstance(pick_target, dict):
+        candidates.append((pick_target, "pick_target"))
+
+    for mapping, source_label in candidates:
+        for key in keys:
+            if key in mapping and mapping[key] is not None:
+                return _vec3_from_any(mapping[key], f"{source_label}.{key}")
+
+    if M0609_TRAY_DROP_POSITION_ENV:
+        return _vec3_from_any(
+            M0609_TRAY_DROP_POSITION_ENV,
+            "M0609_TRAY_DROP_POSITION",
+        )
+
+    raise ValueError(
+        "교안 방식 PickPlaceController 명령에는 tray/drop 좌표가 필요합니다. "
+        "환경변수 M0609_TRAY_DROP_POSITION='x,y,z'를 지정하거나, "
+        "주문 pick step/pick_target에 tray_drop_position 또는 placing_position을 넣어주세요."
+    )
+
+
+def pre_place_position_from_step(
+    step: dict[str, Any],
+    placing_position: list[float],
+) -> list[float] | None:
+    keys = (
+        "pre_place_position",
+        "place_waypoint_position",
+        "place_via_position",
+        "via_position",
+    )
+    default_z = float(placing_position[2])
+    candidates: list[tuple[dict[str, Any], str]] = [(step, "pick step")]
+    pick_target = step.get("pick_target")
+    if isinstance(pick_target, dict):
+        candidates.append((pick_target, "pick_target"))
+
+    for mapping, source_label in candidates:
+        for key in keys:
+            if key in mapping and mapping[key] is not None:
+                return _vec3_from_any_with_default_z(
+                    mapping[key],
+                    f"{source_label}.{key}",
+                    default_z,
+                )
+
+    return None
 
 
 def is_m0609_success_state(state: str, expected: set[str]) -> bool:
@@ -490,6 +681,16 @@ class UiOrderNavigator(AmrNavigator):
         vision_request_file: Path,
         m0609_command_file: Path,
         m0609_status_file: Path,
+        vision_compare_before_approach: bool,
+        vision_compare_required: bool,
+        vision_compare_classes: list[str],
+        vision_camera_pose_source: str,
+        vision_camera_prim_path: str | None,
+        vision_camera_query: str,
+        vision_compare_timeout_sec: float,
+        vision_compare_warmup_sec: float,
+        vision_compare_lookup_timeout_sec: float,
+        vision_debug_report: bool,
         poll_order_file: bool,
         pick_delay_sec: float,
         m0609_poll_sec: float,
@@ -502,6 +703,19 @@ class UiOrderNavigator(AmrNavigator):
         self.vision_request_file = vision_request_file
         self.m0609_command_file = m0609_command_file
         self.m0609_status_file = m0609_status_file
+        self.vision_compare_before_approach = bool(vision_compare_before_approach)
+        self.vision_compare_required = bool(vision_compare_required)
+        self.vision_compare_classes = list(vision_compare_classes or ["box"])
+        self.vision_camera_pose_source = vision_camera_pose_source
+        self.vision_camera_prim_path = vision_camera_prim_path
+        self.vision_camera_query = vision_camera_query
+        self.vision_compare_timeout_sec = max(0.1, float(vision_compare_timeout_sec))
+        self.vision_compare_warmup_sec = max(0.0, float(vision_compare_warmup_sec))
+        self.vision_compare_lookup_timeout_sec = max(
+            0.01,
+            float(vision_compare_lookup_timeout_sec),
+        )
+        self.vision_debug_report = bool(vision_debug_report)
         self.poll_order_file_enabled = poll_order_file
         self.pick_delay_sec = max(0.1, float(pick_delay_sec))
         self.m0609_poll_sec = max(0.05, float(m0609_poll_sec))
@@ -551,6 +765,13 @@ class UiOrderNavigator(AmrNavigator):
         )
         self.get_logger().info(f"writing M0609 command file: {self.m0609_command_file}")
         self.get_logger().info(f"reading M0609 status file: {self.m0609_status_file}")
+        self.get_logger().info(
+            "vision xy compare before approach: "
+            f"{self.vision_compare_before_approach}, "
+            f"classes={self.vision_compare_classes}, "
+            f"camera_pose_source={self.vision_camera_pose_source}, "
+            f"debug_report={self.vision_debug_report}"
+        )
         self.get_logger().info(
             f"publishing vision requests on {vision_request_topic}"
         )
@@ -730,6 +951,84 @@ class UiOrderNavigator(AmrNavigator):
         self.get_logger().info(message)
         self.start(goal, on_done=self._on_move_done)
 
+    def _next_pick_step_for_active_route(self) -> dict[str, Any] | None:
+        for index in range(self.active_step_index + 1, len(self.active_steps)):
+            step = self.active_steps[index]
+            if str(step.get("type", "")).strip() == "pick":
+                return step
+        return None
+
+    def before_fine_approach(self) -> bool:
+        if (
+            not self.vision_compare_before_approach
+            or self.active_order is None
+            or self.active_step is None
+            or not is_object_approach_step(self.active_step)
+        ):
+            return True
+
+        try:
+            self._run_vision_xy_compare_before_fine_approach()
+        except Exception as error:
+            message = f"vision xy compare before fine approach failed: {error}"
+            if self.vision_compare_required:
+                self._fail_active_order(message)
+                return False
+            self.get_logger().warning(message)
+        return True
+
+    def _run_vision_xy_compare_before_fine_approach(self) -> None:
+        pick_step = self._next_pick_step_for_active_route()
+        if pick_step is None:
+            raise RuntimeError("no upcoming pick step found for vision comparison")
+
+        actual = pick_position_from_step(pick_step)
+
+        from vision.box_coordinate_estimator import estimate_box_world_from_current_camera
+
+        self.get_logger().info(
+            "running vision xy compare before fine approach: "
+            f"classes={self.vision_compare_classes}, "
+            f"camera_pose_source={self.vision_camera_pose_source}"
+        )
+        live = estimate_box_world_from_current_camera(
+            timeout_sec=self.vision_compare_timeout_sec,
+            warmup_sec=self.vision_compare_warmup_sec,
+            lookup_timeout_sec=self.vision_compare_lookup_timeout_sec,
+            camera_pose_source=self.vision_camera_pose_source,
+            camera_prim_path=self.vision_camera_prim_path,
+            camera_query=self.vision_camera_query,
+            classes=self.vision_compare_classes,
+            min_select_conf=0.10,
+            select_mode="image-center",
+            estimate_mode="surface-slice",
+            reference_world_xyz_m=actual,
+        )
+        if self.vision_debug_report:
+            from vision.box_debug_report import print_box_debug_report
+
+            print_box_debug_report(live)
+
+        predicted = live.result.predicted_object_world_xyz_m
+        actual_x = float(actual[0])
+        actual_y = float(actual[1])
+        predicted_x = float(predicted[0])
+        predicted_y = float(predicted[1])
+        delta_x = predicted_x - actual_x
+        delta_y = predicted_y - actual_y
+        error_xy = math.hypot(delta_x, delta_y)
+        line = (
+            "[VISION XY COMPARE] "
+            f"actual_xy=({actual_x:.6f}, {actual_y:.6f}) "
+            f"vision_xy=({predicted_x:.6f}, {predicted_y:.6f}) "
+            f"delta_xy=({delta_x:.6f}, {delta_y:.6f}) "
+            f"error_xy_m={error_xy:.6f}"
+        )
+        print(line, flush=True)
+        self.get_logger().info(
+            f"{line} camera_pose_source={live.camera_pose_world_source}"
+        )
+
     def _start_pick_step(self, step: dict[str, Any]) -> None:
         if self.active_order is None:
             return
@@ -772,8 +1071,10 @@ class UiOrderNavigator(AmrNavigator):
 
     def _build_pick_sequence(self, step: dict[str, Any]) -> list[dict[str, Any]]:
         pick_position = pick_position_from_step(step)
+        placing_position = tray_drop_position_from_step(step)
+        pre_place_position = pre_place_position_from_step(step, placing_position)
         pick_frame = pick_frame_from_step(step)
-        close_width_m = gripper_width_m_from_step(step)
+        object_width_m, close_width_m = pick_close_width_m_from_step(step)
         route_step = status_step_summary(
             step,
             self.active_step_index,
@@ -789,62 +1090,52 @@ class UiOrderNavigator(AmrNavigator):
             "route_step": route_step,
             "created_at": datetime.now().isoformat(timespec="seconds"),
         }
+        pre_place_payload = (
+            {"pre_place_position": pre_place_position}
+            if pre_place_position is not None
+            else {}
+        )
 
-        return [
+        # 교안 방식:
+        # M0609 제어 파일의 PickPlaceController가 한 번의 coord_only 명령 안에서
+        # 접근, 하강, 그립, 리프트, 경유, place, release까지 연속 수행하게 한다.
+        # 안정적으로 pick/place가 되던 단일 명령 경로로 유지한다.
+        sequence = [
             {
-                "label": "pick_position 접근 후 gripper 닫기",
-                "success_states": {"pick_close_done"},
-                "timeout_sec": DEFAULT_PICK_CLOSE_TIMEOUT_SEC,
+                "label": "PickPlaceController 연속 pick -> tray drop",
+                "success_states": {"done"},
+                "timeout_sec": DEFAULT_PICK_PLACE_TIMEOUT_SEC,
                 "payload": {
                     **metadata,
-                    "id": make_command_id("ui_pick_close"),
-                    "mode": "pick_close_only",
+                    "id": make_command_id("ui_pick_place_controller"),
+                    "mode": "coord_only",
                     "frame": pick_frame,
                     "start": pick_position,
+                    "end": placing_position,
                     "pick_position": pick_position,
+                    "placing_position": placing_position,
+                    **pre_place_payload,
                     "gripper_width_m": close_width_m,
+                    "gripper_close_joint": PICK_PLACE_GRIPPER_CLOSE_JOINT,
+                    "object_width_m": object_width_m,
+                    "gripper_contact_margin_m": PICK_GRIPPER_CONTACT_MARGIN_M,
                 },
             },
             {
-                "label": "joint 1~6: 0,0,90,0,90,0",
+                "label": "pick 이전 자세로 return",
                 "success_states": {"joint_done"},
                 "timeout_sec": DEFAULT_JOINT_COMMAND_TIMEOUT_SEC,
                 "payload": {
                     **metadata,
-                    "id": make_command_id("ui_joint_lift"),
+                    "id": make_command_id("ui_joint_return"),
                     "mode": "joint_control",
                     "unit": "deg",
-                    "arm_joints_deg": PICK_LIFT_JOINTS_DEG,
+                    "arm_joints_deg": PICK_RETURN_JOINTS_DEG,
                     "joint_steps": 60,
-                },
-            },
-            {
-                "label": "joint 1~6: 180,60,60,0,60,90",
-                "success_states": {"joint_done"},
-                "timeout_sec": DEFAULT_JOINT_COMMAND_TIMEOUT_SEC,
-                "payload": {
-                    **metadata,
-                    "id": make_command_id("ui_joint_transfer"),
-                    "mode": "joint_control",
-                    "unit": "deg",
-                    "arm_joints_deg": PICK_TRANSFER_JOINTS_DEG,
-                    "joint_steps": 60,
-                },
-            },
-            {
-                "label": "gripper 11cm 열기",
-                "success_states": {"gripper_done"},
-                "timeout_sec": DEFAULT_GRIPPER_COMMAND_TIMEOUT_SEC,
-                "payload": {
-                    **metadata,
-                    "id": make_command_id("ui_gripper_open"),
-                    "mode": "gripper",
-                    "gripper_width_mm": RELEASE_GRIPPER_WIDTH_MM,
-                    "gripper_close_joint": 0.0,
-                    "gripper_hold_steps": 30,
                 },
             },
         ]
+        return sequence
 
     def _start_next_pick_command(self) -> None:
         self._cancel_pick_timer()
@@ -864,6 +1155,7 @@ class UiOrderNavigator(AmrNavigator):
             return
 
         command["started_at"] = time.monotonic()
+        command["started_wall_time"] = time.time()
         self.active_pick_command = command
         self._write_order_status(
             self.active_order,
@@ -907,6 +1199,12 @@ class UiOrderNavigator(AmrNavigator):
         status = read_json_file(self.m0609_status_file)
         state = str(status.get("state", "") if isinstance(status, dict) else "")
         status_id = str(status.get("id", "") if isinstance(status, dict) else "")
+        elapsed = time.monotonic() - float(command["started_at"])
+        started_wall_time = float(command.get("started_wall_time", 0.0))
+        try:
+            status_time = float(status.get("time", 0.0) if isinstance(status, dict) else 0.0)
+        except (TypeError, ValueError):
+            status_time = 0.0
 
         if status_id == command_id and is_m0609_error_state(state):
             message = str(status.get("message") or status.get("error") or state)
@@ -925,7 +1223,20 @@ class UiOrderNavigator(AmrNavigator):
             self._start_next_pick_command()
             return
 
-        elapsed = time.monotonic() - float(command["started_at"])
+        if (
+            state == "waiting_command"
+            and status_time >= started_wall_time
+            and elapsed >= DEFAULT_WAITING_COMMAND_DONE_GRACE_SEC
+        ):
+            self.get_logger().warning(
+                "M0609 command returned to waiting_command without visible "
+                f"success state; treating as done: {command_id} / {command['label']}"
+            )
+            self.active_pick_command_index += 1
+            self.active_pick_command = None
+            self._start_next_pick_command()
+            return
+
         if elapsed > float(command["timeout_sec"]):
             self._fail_active_order(
                 f"M0609 command timeout after {elapsed:.1f}s: {command['label']}"
@@ -1386,6 +1697,66 @@ def parse_args() -> argparse.Namespace:
             DEFAULT_VISION_REQUEST_TOPIC,
         ),
     )
+    parser.add_argument(
+        "--no-vision-compare-before-approach",
+        action="store_true",
+        help="Disable the one-shot vision xy comparison before fine approach.",
+    )
+    parser.add_argument(
+        "--vision-compare-required",
+        action="store_true",
+        help="Stop the order if the pre-approach vision xy comparison fails.",
+    )
+    parser.add_argument(
+        "--vision-compare-classes",
+        nargs="+",
+        default=DEFAULT_VISION_COMPARE_CLASSES,
+        help="YOLOE class prompts used for the pre-approach xy comparison.",
+    )
+    parser.add_argument(
+        "--vision-camera-pose-source",
+        choices=("auto", "tf", "isaac-stage", "pose-json", "manual"),
+        default=DEFAULT_VISION_COMPARE_CAMERA_POSE_SOURCE,
+        help="Camera pose source for the pre-approach xy comparison.",
+    )
+    parser.add_argument(
+        "--vision-camera-prim-path",
+        default=os.environ.get("VISION_CAMERA_PRIM_PATH"),
+        help="Camera prim path when --vision-camera-pose-source uses isaac-stage.",
+    )
+    parser.add_argument(
+        "--vision-camera-query",
+        default=os.environ.get("VISION_CAMERA_QUERY", "Camera"),
+    )
+    parser.add_argument(
+        "--vision-compare-timeout-sec",
+        type=float,
+        default=DEFAULT_VISION_COMPARE_TIMEOUT_SEC,
+    )
+    parser.add_argument(
+        "--vision-compare-warmup-sec",
+        type=float,
+        default=DEFAULT_VISION_COMPARE_WARMUP_SEC,
+    )
+    parser.add_argument(
+        "--vision-compare-lookup-timeout-sec",
+        type=float,
+        default=DEFAULT_VISION_COMPARE_LOOKUP_TIMEOUT_SEC,
+    )
+    vision_debug_group = parser.add_mutually_exclusive_group()
+    vision_debug_group.add_argument(
+        "--vision-debug-report",
+        dest="vision_debug_report",
+        action="store_true",
+        default=DEFAULT_VISION_DEBUG_REPORT,
+        help="Print the detailed vision data-log report before fine approach.",
+    )
+    vision_debug_group.add_argument(
+        "--no-vision-debug-report",
+        dest="vision_debug_report",
+        action="store_false",
+        help="Do not print the detailed vision data-log report before fine approach.",
+    )
     parser.add_argument("--no-file-poll", action="store_true")
     parser.add_argument(
         "--ignore-existing-order",
@@ -1474,6 +1845,16 @@ def main() -> None:
         vision_request_file=args.vision_request_file,
         m0609_command_file=args.m0609_command_file,
         m0609_status_file=args.m0609_status_file,
+        vision_compare_before_approach=not args.no_vision_compare_before_approach,
+        vision_compare_required=args.vision_compare_required,
+        vision_compare_classes=args.vision_compare_classes,
+        vision_camera_pose_source=args.vision_camera_pose_source,
+        vision_camera_prim_path=args.vision_camera_prim_path,
+        vision_camera_query=args.vision_camera_query,
+        vision_compare_timeout_sec=args.vision_compare_timeout_sec,
+        vision_compare_warmup_sec=args.vision_compare_warmup_sec,
+        vision_compare_lookup_timeout_sec=args.vision_compare_lookup_timeout_sec,
+        vision_debug_report=args.vision_debug_report,
         poll_order_file=not args.no_file_poll,
         pick_delay_sec=args.pick_delay,
         m0609_poll_sec=args.m0609_poll_sec,

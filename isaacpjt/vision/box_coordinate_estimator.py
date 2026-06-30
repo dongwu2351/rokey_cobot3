@@ -111,6 +111,11 @@ class BoxCoordinateResult:
     abs_delta_xyz_m: np.ndarray | None = None
     error_norm_m: float | None = None
     camera_world_calibration: CameraWorldCalibration | None = None
+    camera_ray_convention: str = "isaac-y-forward"
+    depth_window_px: int = 5
+    min_depth_m: float = 0.05
+    max_depth_m: float = 10.0
+    slice_tolerance_m: float = 0.002
 
 
 @dataclass(frozen=True)
@@ -579,6 +584,11 @@ def estimate_box_world_from_images(
         abs_delta_xyz_m=abs_delta,
         error_norm_m=error_norm,
         camera_world_calibration=calibration,
+        camera_ray_convention=str(camera_ray_convention),
+        depth_window_px=int(depth_window_px),
+        min_depth_m=float(min_depth_m),
+        max_depth_m=float(max_depth_m),
+        slice_tolerance_m=float(slice_tolerance_m),
     )
 
 
@@ -899,6 +909,11 @@ def box_coordinate_result_to_dict(result: BoxCoordinateResult) -> dict[str, obje
         "error_norm_m": result.error_norm_m,
         "error_norm_mm": None if result.error_norm_m is None else float(result.error_norm_m * 1000.0),
         "camera_world_calibration": camera_world_calibration_to_dict(calibration),
+        "camera_ray_convention": result.camera_ray_convention,
+        "depth_window_px": int(result.depth_window_px),
+        "min_depth_m": float(result.min_depth_m),
+        "max_depth_m": float(result.max_depth_m),
+        "slice_tolerance_m": float(result.slice_tolerance_m),
         "max_world_z_m": (
             float(estimate.max_world_z_m) if isinstance(estimate, SurfaceSliceEstimate) else None
         ),
@@ -1074,6 +1089,15 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--output-dir", default=str(DEFAULT_OUTPUT_DIR))
     parser.add_argument("--save-json", default=None)
     parser.add_argument("--save-overlay", default=None)
+    parser.add_argument(
+        "--debug-report",
+        action="store_true",
+        help=(
+            "Print and save a detailed data-log report: detection center, "
+            "camera-local point, camera-to-world matrix, world point, "
+            "and surface-slice highest-z/xy selection details."
+        ),
+    )
     return parser.parse_args()
 
 
@@ -1184,10 +1208,20 @@ def main() -> int:
             "slice_tolerance_m": float(args.slice_tolerance_m),
             "actual_world": args.actual_world,
             "overlay_path": str(saved_overlay),
+            "debug_report_enabled": bool(args.debug_report),
         }
     )
+    if args.debug_report:
+        try:
+            from .box_debug_report import box_debug_report_to_dict, print_box_debug_report
+        except ImportError:
+            from vision.box_debug_report import box_debug_report_to_dict, print_box_debug_report
+
+        payload["debug_report"] = box_debug_report_to_dict(live)
     saved_json = write_result_json(payload, json_path)
     print_summary(live, saved_overlay, saved_json)
+    if args.debug_report:
+        print_box_debug_report(live)
     return 0
 
 

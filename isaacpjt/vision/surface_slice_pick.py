@@ -19,6 +19,9 @@ class SurfaceSliceEstimate:
     pick_camera_xyz_m: np.ndarray
     pick_world_xyz_m: np.ndarray
     pick_image_uv: tuple[float, float]
+    max_world_z_pixel_uv: tuple[float, float]
+    max_world_z_camera_xyz_m: np.ndarray
+    max_world_z_world_xyz_m: np.ndarray
     top_world_z_m: float
     max_world_z_m: float
     slice_tolerance_m: float
@@ -131,6 +134,7 @@ def estimate_surface_slice_world(
     translation = np.asarray(camera_pose_world.translation_m, dtype=np.float64).reshape(3)
     world_points = camera_points @ rotation.T + translation
     world_z = world_points[:, 2]
+    max_world_z_index = int(np.argmax(world_z))
     max_world_z = float(np.max(world_z))
     tolerance = max(0.0, float(slice_tolerance_m))
     slice_mask = world_z >= max_world_z - tolerance
@@ -148,11 +152,16 @@ def estimate_surface_slice_world(
     rgb_height, rgb_width = image_arr.shape[:2]
     pick_u = float(np.mean(slice_xs) * float(rgb_width) / float(depth_width))
     pick_v = float(np.mean(slice_ys) * float(rgb_height) / float(depth_height))
+    max_u = float(xs[max_world_z_index] * float(rgb_width) / float(depth_width))
+    max_v = float(ys[max_world_z_index] * float(rgb_height) / float(depth_height))
 
     return SurfaceSliceEstimate(
         pick_camera_xyz_m=pick_camera,
         pick_world_xyz_m=pick_world,
         pick_image_uv=(pick_u, pick_v),
+        max_world_z_pixel_uv=(max_u, max_v),
+        max_world_z_camera_xyz_m=camera_points[max_world_z_index],
+        max_world_z_world_xyz_m=world_points[max_world_z_index],
         top_world_z_m=max_world_z,
         max_world_z_m=max_world_z,
         slice_tolerance_m=tolerance,
@@ -174,6 +183,9 @@ def surface_slice_to_dict(estimate: SurfaceSliceEstimate) -> dict[str, object]:
         "pick_camera_xyz_m": array_to_list(estimate.pick_camera_xyz_m),
         "pick_world_xyz_m": array_to_list(estimate.pick_world_xyz_m),
         "pick_image_uv": [float(value) for value in estimate.pick_image_uv],
+        "max_world_z_pixel_uv": [float(value) for value in estimate.max_world_z_pixel_uv],
+        "max_world_z_camera_xyz_m": array_to_list(estimate.max_world_z_camera_xyz_m),
+        "max_world_z_world_xyz_m": array_to_list(estimate.max_world_z_world_xyz_m),
         "top_world_z_m": float(estimate.top_world_z_m),
         "max_world_z_m": float(estimate.max_world_z_m),
         "slice_tolerance_m": float(estimate.slice_tolerance_m),

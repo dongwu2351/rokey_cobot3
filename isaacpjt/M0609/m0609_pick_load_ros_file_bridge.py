@@ -91,7 +91,20 @@ class M0609PickLoadFileBridge(Node):
             "close_at_pick",
             "pick_and_close",
         }
-        if mode in pick_close_only_modes:
+        move_only_modes = {
+            "move_only",
+            "move_to",
+            "ee_move",
+            "end_effector_move",
+            "return_to_pick",
+        }
+        if mode in move_only_modes:
+            self._validate_vector(
+                payload,
+                ("target_position", "target", "goal", "goal_position", "pick_position", "position", "end"),
+                "target_position",
+            )
+        elif mode in pick_close_only_modes:
             self._validate_vector(
                 payload,
                 ("start", "start_position", "pick", "pick_position"),

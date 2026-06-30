@@ -464,6 +464,10 @@ class AmrNavigator(Node):
         )
         self._restart_control_timer()
 
+    def before_fine_approach(self) -> bool:
+        """Hook for callers that need a synchronous check before fine approach."""
+        return True
+
     def get_current_yaw(self) -> float | None:
         try:
             transform = self.tf_buffer.lookup_transform(
@@ -679,6 +683,13 @@ class AmrNavigator(Node):
                     f"first yaw alignment done: {current_deg:.2f} deg"
                 )
                 self.state = "WAITING_BEFORE_APPROACH"
+                try:
+                    if not self.before_fine_approach():
+                        return
+                except Exception as error:
+                    self.get_logger().error(
+                        f"before_fine_approach hook failed: {error}"
+                    )
                 self.delay_timer = self.create_timer(0.5, self.start_approach_once)
             return
 

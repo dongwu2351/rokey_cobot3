@@ -48,8 +48,6 @@ except Exception:
     PhysxSchema = None
 
 from isaacsim.core.api import World
-from isaacsim.core.api.materials.physics_material import PhysicsMaterial
-from isaacsim.core.prims import SingleGeometryPrim
 from isaacsim.robot.manipulators.grippers import ParallelGripper
 from isaacsim.robot.manipulators.manipulators import SingleManipulator
 
@@ -59,11 +57,7 @@ if RMPFLOW_DIR not in sys.path:
     sys.path.insert(0, RMPFLOW_DIR)
 
 from m0609_pick_place_controller import PickPlaceController
-from gripper_width_control import (
-    contact_margin_from_env,
-    effective_gripper_width_m,
-    width_to_close_joint,
-)
+from m0609_rmpflow_controller import RMPFlowController
 
 
 # -----------------------------------------------------------------------------
@@ -129,27 +123,12 @@ GRIPPER_OPEN = np.array([GRIPPER_OPEN_JOINT_AT_10CM, GRIPPER_OPEN_JOINT_AT_10CM]
 # Coordinate-only mode cannot infer object width. Tune this value if the object slips or is crushed.
 # You can override this globally with COORD_ONLY_CLOSED_JOINT or per ROS command with
 # gripper_close_joint / gripper_width_m. In this gripper model, 0.0 is open and
-# about 0.5 is strongly closed.
-GRIPPER_CLOSE_AT_ZERO_WIDTH = float(os.environ.get("GRIPPER_CLOSE_AT_ZERO_WIDTH", "0.50"))
-GRIPPER_CLOSE_AT_MAX_WIDTH = float(os.environ.get("GRIPPER_CLOSE_AT_MAX_WIDTH", "0.12"))
-GRIPPER_CLOSE_MIN = float(os.environ.get("GRIPPER_CLOSE_MIN", "0.08"))
-GRIPPER_CLOSE_MAX = float(os.environ.get("GRIPPER_CLOSE_MAX", "0.50"))
+# about 0.63 is strongly closed.
+COORD_ONLY_CLOSED_JOINT = float(os.environ.get("COORD_ONLY_CLOSED_JOINT", "0.42"))
+GRIPPER_CLOSE_AT_ZERO_WIDTH = float(os.environ.get("GRIPPER_CLOSE_AT_ZERO_WIDTH", "0.63"))
+GRIPPER_CLOSE_MIN = float(os.environ.get("GRIPPER_CLOSE_MIN", "0.00"))
+GRIPPER_CLOSE_MAX = float(os.environ.get("GRIPPER_CLOSE_MAX", "0.63"))
 GRIPPER_OPEN_WIDTH_M = float(os.environ.get("GRIPPER_OPEN_WIDTH_M", "0.10"))
-GRIPPER_CONTACT_MARGIN_M = contact_margin_from_env(os.environ)
-M0609_TARGET_OBJECT_WIDTH_M = float(os.environ.get("M0609_TARGET_OBJECT_WIDTH_M", "0.075"))
-_DEFAULT_COORD_ONLY_CLOSED_JOINT = width_to_close_joint(
-    M0609_TARGET_OBJECT_WIDTH_M,
-    open_width_m=GRIPPER_OPEN_WIDTH_M,
-    open_joint=GRIPPER_OPEN_JOINT_AT_10CM,
-    close_at_zero_width=GRIPPER_CLOSE_AT_ZERO_WIDTH,
-    close_at_max_width=GRIPPER_CLOSE_AT_MAX_WIDTH,
-    close_min=GRIPPER_CLOSE_MIN,
-    close_max=GRIPPER_CLOSE_MAX,
-    contact_margin_m=GRIPPER_CONTACT_MARGIN_M,
-)
-COORD_ONLY_CLOSED_JOINT = float(
-    os.environ.get("COORD_ONLY_CLOSED_JOINT", f"{_DEFAULT_COORD_ONLY_CLOSED_JOINT:.6f}")
-)
 GRIPPER_CLOSE = np.array([COORD_ONLY_CLOSED_JOINT, COORD_ONLY_CLOSED_JOINT], dtype=float)
 GRIPPER_DELTA = np.array([-0.5, -0.5], dtype=float)
 GRIPPER_COMMAND_HOLD_STEPS = int(os.environ.get("GRIPPER_COMMAND_HOLD_STEPS", "30"))
@@ -223,28 +202,14 @@ RELEASE_FORCE_OPEN_GRIPPER = os.environ.get("RELEASE_FORCE_OPEN_GRIPPER", "1").l
 RELEASE_OPEN_EVENT = int(os.environ.get("RELEASE_OPEN_EVENT", "7"))
 RELEASE_OPEN_HOLD_STEPS = int(os.environ.get("RELEASE_OPEN_HOLD_STEPS", "60"))
 POST_DROP_SETTLE_STEPS = int(os.environ.get("POST_DROP_SETTLE_STEPS", "45"))
-
-SAFE_GRIP_PHYSICS_ENABLED = os.environ.get("SAFE_GRIP_PHYSICS_ENABLED", "1").lower() in ("1", "true", "yes", "on")
-FINGER_STATIC = float(os.environ.get("FINGER_STATIC", "2.5"))
-FINGER_DYNAMIC = float(os.environ.get("FINGER_DYNAMIC", "2.0"))
-TARGET_STATIC = float(os.environ.get("TARGET_STATIC", "2.0"))
-TARGET_DYNAMIC = float(os.environ.get("TARGET_DYNAMIC", "1.5"))
-CONTACT_RESTITUTION = float(os.environ.get("CONTACT_RESTITUTION", "0.0"))
-M0609_TEDDY_MASS_KG = float(os.environ.get("M0609_TEDDY_MASS_KG", os.environ.get("TEDDY_BEAR_MASS", "0.06")))
-M0609_TEDDY_TARGET_WIDTH_M = float(os.environ.get("M0609_TEDDY_TARGET_WIDTH_M", "0.075"))
-M0609_TEDDY_PROXY_SHRINK_M = float(os.environ.get("M0609_TEDDY_PROXY_SHRINK_M", "0.002"))
-M0609_TEDDY_PROXY_HEIGHT_M = float(os.environ.get("M0609_TEDDY_PROXY_HEIGHT_M", M0609_TEDDY_TARGET_WIDTH_M))
-M0609_TEDDY_TARGET_PRIM_PATHS = [
-    item.strip()
-    for item in os.environ.get(
-        "M0609_TEDDY_TARGET_PRIMS",
-        ",".join(
-            f"/World/Beta_map/warehouse_prj_1/object/teddy_bear/teddy_bear_from_pencil_{index}"
-            for index in range(27, 31)
-        ),
-    ).split(",")
-    if item.strip()
-]
+COORD_DONE_AFTER_RELEASE_SEC = float(os.environ.get("COORD_DONE_AFTER_RELEASE_SEC", "1.2"))
+COORD_DONE_FALLBACK_ON_RELEASE = os.environ.get(
+    "COORD_DONE_FALLBACK_ON_RELEASE", "1"
+).lower() in ("1", "true", "yes", "on")
+MOVE_ONLY_TOL_M = float(os.environ.get("MOVE_ONLY_TOL_M", "0.035"))
+MOVE_ONLY_MAX_STEPS = int(os.environ.get("MOVE_ONLY_MAX_STEPS", "900"))
+MOVE_ONLY_STABLE_STEPS = int(os.environ.get("MOVE_ONLY_STABLE_STEPS", "8"))
+MOVE_ONLY_STEP_RENDER = os.environ.get("MOVE_ONLY_STEP_RENDER", "1").lower() in ("1", "true", "yes", "on")
 
 # -----------------------------------------------------------------------------
 # ROS arm joint command support
@@ -275,6 +240,13 @@ ARM_JOINT_COMMAND_MODES = {
 }
 ARM_JOINT_QUERY_MODES = {"get_joints", "query_joints", "read_joints", "joint_status"}
 PICK_CLOSE_ONLY_MODES = {"pick_close_only", "pick_only", "close_at_pick", "pick_and_close"}
+MOVE_ONLY_MODES = {
+    "move_only",
+    "move_to",
+    "ee_move",
+    "end_effector_move",
+    "return_to_pick",
+}
 
 
 
@@ -289,58 +261,36 @@ def _first_present(payload: dict, names):
     return None
 
 
+def _payload_bool(payload: dict, names, default=False) -> bool:
+    value = _first_present(payload, names)
+    if value is None:
+        return bool(default)
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    text = str(value).strip().lower()
+    if text in ("1", "true", "yes", "on"):
+        return True
+    if text in ("0", "false", "no", "off"):
+        return False
+    raise RuntimeError(f"boolean payload value expected for {names}; got={value!r}")
+
+
 def gripper_width_to_close_joint(width_m) -> float:
     """Convert target finger gap width [m] to the simulated close joint value.
 
     Approximate model used here:
       - width = GRIPPER_OPEN_WIDTH_M, joint = GRIPPER_OPEN_JOINT_AT_10CM, usually 0.0
-      - width = 0.0, joint = GRIPPER_CLOSE_AT_ZERO_WIDTH, usually 0.5
-      - width = GRIPPER_OPEN_WIDTH_M as an object jaw width still closes to
-        GRIPPER_CLOSE_AT_MAX_WIDTH, matching the safe-grip asset example.
-      - GRIPPER_CONTACT_MARGIN_M subtracts a small gap so the fingers close
-        slightly deeper than the measured object width.
+      - width = 0.0, joint = GRIPPER_CLOSE_AT_ZERO_WIDTH, usually 0.63
     """
-    return width_to_close_joint(
-        width_m,
-        open_width_m=GRIPPER_OPEN_WIDTH_M,
-        open_joint=GRIPPER_OPEN_JOINT_AT_10CM,
-        close_at_zero_width=GRIPPER_CLOSE_AT_ZERO_WIDTH,
-        close_at_max_width=GRIPPER_CLOSE_AT_MAX_WIDTH,
-        close_min=GRIPPER_CLOSE_MIN,
-        close_max=GRIPPER_CLOSE_MAX,
-        contact_margin_m=GRIPPER_CONTACT_MARGIN_M,
-    )
-
-
-def gripper_width_status_from_payload(payload: dict) -> dict:
-    direct_value = _first_present(payload, [
-        "gripper_close_joints", "gripper_joint_positions", "gripper_link_values",
-        "gripper_link_joints", "gripper_joints", "gripper_finger_joints",
-        "gripper_close_joint", "close_joint", "closed_joint",
-        "gripper_joint", "gripper_close",
-    ])
-    if direct_value is not None:
-        return {}
-
-    width_m = _first_present(payload, ["gripper_width_m", "gripper_gap_m", "gripper_opening_m"])
-    if width_m is None:
-        width_mm = _first_present(payload, ["gripper_width_mm", "gripper_gap_mm", "gripper_opening_mm"])
-        if width_mm is None:
-            return {}
-        requested_width_m = float(width_mm) / 1000.0
-    else:
-        requested_width_m = float(width_m)
-
-    effective_width = effective_gripper_width_m(
-        requested_width_m,
-        open_width_m=GRIPPER_OPEN_WIDTH_M,
-        contact_margin_m=GRIPPER_CONTACT_MARGIN_M,
-    )
-    return {
-        "requested_gripper_width_m": requested_width_m,
-        "effective_gripper_width_m": effective_width,
-        "gripper_contact_margin_m": GRIPPER_CONTACT_MARGIN_M,
-    }
+    width = float(width_m)
+    if not np.isfinite(width):
+        raise RuntimeError(f"gripper width must be finite. got={width_m!r}")
+    width = float(np.clip(width, 0.0, max(1e-6, GRIPPER_OPEN_WIDTH_M)))
+    ratio_closed = 1.0 - width / max(1e-6, GRIPPER_OPEN_WIDTH_M)
+    value = GRIPPER_OPEN_JOINT_AT_10CM + ratio_closed * (GRIPPER_CLOSE_AT_ZERO_WIDTH - GRIPPER_OPEN_JOINT_AT_10CM)
+    return float(np.clip(value, GRIPPER_CLOSE_MIN, GRIPPER_CLOSE_MAX))
 
 
 def _parse_gripper_pair(value, label="gripper joints") -> np.ndarray:
@@ -399,12 +349,12 @@ def parse_gripper_close_from_payload(payload: dict):
     width_m = _first_present(payload, ["gripper_width_m", "gripper_gap_m", "gripper_opening_m"])
     if width_m is not None:
         value = gripper_width_to_close_joint(float(width_m))
-        return np.array([value, value], dtype=float), "width_m_minus_margin"
+        return np.array([value, value], dtype=float), "width_m"
 
     width_mm = _first_present(payload, ["gripper_width_mm", "gripper_gap_mm", "gripper_opening_mm"])
     if width_mm is not None:
         value = gripper_width_to_close_joint(float(width_mm) / 1000.0)
-        return np.array([value, value], dtype=float), "width_mm_minus_margin"
+        return np.array([value, value], dtype=float), "width_mm"
 
     return GRIPPER_CLOSE.copy(), "default"
 
@@ -509,7 +459,24 @@ def _coerce_robot_joint_positions(raw, expected_count=0, source="joint positions
     arr = np.asarray(raw, dtype=float)
     if arr.ndim == 0:
         raise RuntimeError(f"{source} returned a scalar; expected a joint position vector")
-    arr = arr.reshape(-1)
+    original_shape = arr.shape
+    if arr.ndim > 1:
+        if expected_count and arr.shape[-1] >= expected_count:
+            # Isaac can return a batched articulation tensor such as (2, 6) when
+            # other robots are alive in the scene. This controller owns one M0609,
+            # so keep the first row for the exact robot command/readback path.
+            arr = arr.reshape(-1, arr.shape[-1])[0, :expected_count]
+        elif expected_count and arr.shape[0] >= expected_count:
+            arr = arr.reshape(arr.shape[0], -1)[:expected_count, 0]
+        elif expected_count:
+            raise RuntimeError(
+                f"{source} returned shape {original_shape}, which cannot be "
+                f"matched to expected joint count {expected_count}"
+            )
+        else:
+            arr = arr.reshape(-1)
+    else:
+        arr = arr.reshape(-1)
     if arr.size == 0:
         return None
     if expected_count and arr.size < expected_count:
@@ -517,6 +484,8 @@ def _coerce_robot_joint_positions(raw, expected_count=0, source="joint positions
             f"{source} returned {arr.size} values, but robot.dof_names has "
             f"{expected_count} entries"
         )
+    if expected_count and arr.size > expected_count:
+        arr = arr[:expected_count]
     if not np.all(np.isfinite(arr)):
         raise RuntimeError(f"{source} returned non-finite values: {arr}")
     return arr
@@ -838,6 +807,113 @@ def apply_arm_joint_command(robot, world, payload: dict) -> dict:
     }
 
 
+def apply_move_only_command(robot, world, controller, target_world, payload: dict) -> dict:
+    """Move the end effector above a single world/base coordinate without pick/place events."""
+    target_world = np.asarray(target_world, dtype=float).reshape(3)
+    target_is_end_effector = _payload_bool(
+        payload,
+        ["target_is_end_effector", "end_effector_target", "target_is_ee"],
+        default=False,
+    )
+    target_ee_world = (
+        target_world.copy()
+        if target_is_end_effector
+        else target_world + EE_OFFSET
+    )
+    tolerance_m = float(
+        _first_present(payload, ["move_tolerance_m", "tolerance_m", "tol_m"]) or MOVE_ONLY_TOL_M
+    )
+    max_steps = int(
+        _first_present(payload, ["move_max_steps", "max_steps", "steps"]) or MOVE_ONLY_MAX_STEPS
+    )
+    stable_required = int(
+        _first_present(payload, ["move_stable_steps", "stable_steps"]) or MOVE_ONLY_STABLE_STEPS
+    )
+    tolerance_m = max(1e-4, tolerance_m)
+    max_steps = max(1, max_steps)
+    stable_required = max(1, stable_required)
+
+    try:
+        controller.reset()
+    except Exception as exc:
+        print(f"  [MOVE ONLY WARN] controller.reset failed: {exc}")
+    if SYNC_MOTION_POLICY_BASE_TO_WORLD:
+        sync_motion_policy_base_to_world(controller, verbose=SYNC_MOTION_POLICY_DEBUG)
+
+    open_gripper(robot)
+    stable_count = 0
+    final_error = None
+    final_ee = None
+    last_log_time = 0.0
+
+    for step in range(1, max_steps + 1):
+        if SYNC_MOTION_POLICY_BASE_TO_WORLD and SYNC_MOTION_POLICY_BASE_EVERY_STEP:
+            sync_motion_policy_base_to_world(controller, verbose=False)
+
+        try:
+            actions = controller.forward(
+                target_end_effector_position=target_ee_world,
+                target_end_effector_orientation=None,
+            )
+        except TypeError:
+            actions = controller.forward(target_ee_world, None)
+        robot.apply_action(actions)
+        open_gripper(robot)
+        world.step(render=MOVE_ONLY_STEP_RENDER)
+
+        ee_pos, _ = robot.end_effector.get_world_pose()
+        final_ee = np.asarray(ee_pos, dtype=float).reshape(3)
+        final_error = float(np.linalg.norm(final_ee - target_ee_world))
+        if final_error <= tolerance_m:
+            stable_count += 1
+        else:
+            stable_count = 0
+
+        now = time.time()
+        if now - last_log_time > 0.35:
+            print(
+                f"  [MOVE ONLY RUN step={step}] "
+                f"target_WORLD={_format_np(target_world)} "
+                f"target_EE_WORLD={_format_np(target_ee_world)} "
+                f"ee_WORLD={_format_np(final_ee)} err={final_error*1000.0:.1f}mm"
+            )
+            last_log_time = now
+
+        if stable_count >= stable_required:
+            break
+
+    reached = final_error is not None and final_error <= tolerance_m
+    result = {
+        "mode": str(payload.get("mode") or "move_only"),
+        "target_position_world": target_world.tolist(),
+        "target_end_effector_world": target_ee_world.tolist(),
+        "target_is_end_effector": target_is_end_effector,
+        "end_effector_world": None if final_ee is None else final_ee.tolist(),
+        "move_error_m": final_error,
+        "move_tolerance_m": tolerance_m,
+        "move_steps": step,
+        "move_reached": bool(reached),
+        "move_stable_steps": stable_count,
+    }
+    try:
+        result.update(
+            {
+                "arm_status": get_arm_joint_status(robot),
+                "gripper_status": get_gripper_joint_status(robot, world=world),
+            }
+        )
+    except Exception as exc:
+        result["status_warning"] = str(exc)
+
+    if not reached:
+        raise RuntimeError(
+            "move_only target was not reached: "
+            f"error={final_error:.4f}m tolerance={tolerance_m:.4f}m "
+            f"target_ee={_format_np(target_ee_world)} ee={_format_np(final_ee)}"
+        )
+    return result
+
+
 def _np3(v):
     return np.array([float(v[0]), float(v[1]), float(v[2])], dtype=float)
 
@@ -854,6 +930,45 @@ def _parse_vec3(value, label="vec3"):
     if arr.size != 3 or not np.all(np.isfinite(arr)):
         raise RuntimeError(f"{label} must be a finite xyz vector. value={value!r}")
     return arr
+
+
+def _parse_optional_vec3(value, label="vec3"):
+    if value is None:
+        return None
+    return _parse_vec3(value, label)
+
+
+def _controller_alpha(controller) -> float:
+    t_value = float(getattr(controller, "_t", 0.0))
+    return float(np.clip(0.5 * (1.0 - np.cos(t_value * np.pi)), 0.0, 1.0))
+
+
+def placing_position_with_pre_place_waypoint(
+    controller,
+    event: int,
+    picking_position: np.ndarray,
+    placing_position: np.ndarray,
+    pre_place_position: np.ndarray | None,
+) -> np.ndarray:
+    if pre_place_position is None or event != 5:
+        return placing_position
+
+    alpha = _controller_alpha(controller)
+    if alpha <= 1e-4:
+        return pre_place_position
+
+    pick_xy = np.asarray(picking_position[:2], dtype=float)
+    via_xy = np.asarray(pre_place_position[:2], dtype=float)
+    place_xy = np.asarray(placing_position[:2], dtype=float)
+
+    if alpha < 0.5:
+        desired_xy = pick_xy + (alpha * 2.0) * (via_xy - pick_xy)
+    else:
+        desired_xy = via_xy + ((alpha - 0.5) * 2.0) * (place_xy - via_xy)
+
+    dynamic_target = np.asarray(placing_position, dtype=float).copy()
+    dynamic_target[:2] = (desired_xy - (1.0 - alpha) * pick_xy) / alpha
+    return dynamic_target
 
 
 def get_prim_world_matrix(prim_path: str):
@@ -1193,171 +1308,6 @@ def find_prim_path_by_name(root_path: str, name: str):
     return None
 
 
-def _safe_name(text: str) -> str:
-    return "".join(ch if ch.isalnum() else "_" for ch in str(text))[-96:] or "prim"
-
-
-def _apply_physics_material(prim_path: str, material, label: str) -> bool:
-    try:
-        SingleGeometryPrim(
-            prim_path=prim_path,
-            name=f"{label}_{_safe_name(prim_path)}",
-        ).apply_physics_material(material)
-        return True
-    except Exception as exc:
-        print(f"  [SAFE GRIP WARN] material skipped: {prim_path} / {exc}")
-        return False
-
-
-def _xform_scale_product(prim) -> np.ndarray:
-    scale = np.ones(3, dtype=float)
-    try:
-        for op in UsdGeom.Xformable(prim).GetOrderedXformOps():
-            if op.GetOpType() != UsdGeom.XformOp.TypeScale:
-                continue
-            value = op.Get()
-            scale *= np.array([abs(float(value[0])), abs(float(value[1])), abs(float(value[2]))], dtype=float)
-    except Exception:
-        pass
-    return np.maximum(scale, 1.0e-6)
-
-
-def _ensure_teddy_bbox_proxy(root_path: str, material) -> str | None:
-    """Create a simple invisible solid collider sized like the safe-grip teddy."""
-    stage = omni.usd.get_context().get_stage()
-    root = stage.GetPrimAtPath(root_path)
-    if not root.IsValid():
-        return None
-
-    proxy_path = f"{root_path}/grip_bbox_collision_proxy"
-    if stage.GetPrimAtPath(proxy_path).IsValid():
-        stage.RemovePrim(proxy_path)
-
-    world_size = np.array(
-        [
-            max(M0609_TEDDY_TARGET_WIDTH_M - 2.0 * M0609_TEDDY_PROXY_SHRINK_M, 1.0e-4),
-            max(M0609_TEDDY_TARGET_WIDTH_M - 2.0 * M0609_TEDDY_PROXY_SHRINK_M, 1.0e-4),
-            max(M0609_TEDDY_PROXY_HEIGHT_M - 2.0 * M0609_TEDDY_PROXY_SHRINK_M, 1.0e-4),
-        ],
-        dtype=float,
-    )
-    root_scale = _xform_scale_product(root)
-    local_size = world_size / root_scale
-    local_center = np.array(
-        [0.0, 0.0, (M0609_TEDDY_PROXY_HEIGHT_M * 0.5) / root_scale[2]],
-        dtype=float,
-    )
-
-    cube = UsdGeom.Cube.Define(stage, proxy_path)
-    cube.GetSizeAttr().Set(1.0)
-    proxy = cube.GetPrim()
-    xform = UsdGeom.Xformable(proxy)
-    xform.ClearXformOpOrder()
-    xform.AddTranslateOp(precision=UsdGeom.XformOp.PrecisionDouble).Set(
-        Gf.Vec3d(float(local_center[0]), float(local_center[1]), float(local_center[2]))
-    )
-    xform.AddScaleOp(precision=UsdGeom.XformOp.PrecisionDouble).Set(
-        Gf.Vec3d(float(local_size[0]), float(local_size[1]), float(local_size[2]))
-    )
-    if not proxy.HasAPI(UsdPhysics.CollisionAPI):
-        UsdPhysics.CollisionAPI.Apply(proxy)
-    UsdPhysics.CollisionAPI(proxy).CreateCollisionEnabledAttr(True)
-    try:
-        UsdGeom.Imageable(proxy).MakeInvisible()
-    except Exception:
-        pass
-    _apply_physics_material(proxy_path, material, "target_proxy_material")
-    print(
-        f"  [SAFE GRIP] proxy={proxy_path} "
-        f"world_size={_format_np(world_size)} local_size={_format_np(local_size)}"
-    )
-    return proxy_path
-
-
-def configure_safe_grip_physics():
-    if not SAFE_GRIP_PHYSICS_ENABLED:
-        print("  [SAFE GRIP] physics material/proxy setup disabled")
-        return
-
-    print("\n" + "=" * 60)
-    print("[SAFE GRIP] gripper/teddy physics")
-    print("=" * 60)
-
-    finger_material = PhysicsMaterial(
-        prim_path="/World/Physics_Materials/m0609_finger_material",
-        static_friction=FINGER_STATIC,
-        dynamic_friction=FINGER_DYNAMIC,
-        restitution=CONTACT_RESTITUTION,
-    )
-    target_material = PhysicsMaterial(
-        prim_path="/World/Physics_Materials/m0609_teddy_material",
-        static_friction=TARGET_STATIC,
-        dynamic_friction=TARGET_DYNAMIC,
-        restitution=CONTACT_RESTITUTION,
-    )
-
-    for link_name in ("left_inner_finger", "right_inner_finger"):
-        link_path = find_prim_path_by_name(ROBOT_CONTAINER_PRIM_PATH, link_name)
-        if not link_path:
-            print(f"  [SAFE GRIP WARN] gripper link not found: {link_name}")
-            continue
-        if _apply_physics_material(link_path, finger_material, "finger_material"):
-            print(f"  [SAFE GRIP] finger material: {link_path}")
-
-    stage = omni.usd.get_context().get_stage()
-    for root_path in M0609_TEDDY_TARGET_PRIM_PATHS:
-        root = stage.GetPrimAtPath(root_path)
-        if not root.IsValid():
-            print(f"  [SAFE GRIP WARN] teddy target missing: {root_path}")
-            continue
-
-        try:
-            root.SetInstanceable(False)
-        except Exception:
-            pass
-
-        if not root.HasAPI(UsdPhysics.RigidBodyAPI):
-            UsdPhysics.RigidBodyAPI.Apply(root)
-        rb_api = UsdPhysics.RigidBodyAPI(root)
-        rb_api.CreateRigidBodyEnabledAttr(True)
-        rb_api.CreateKinematicEnabledAttr(False)
-        rb_api.CreateVelocityAttr(Gf.Vec3f(0.0, 0.0, 0.0))
-        rb_api.CreateAngularVelocityAttr(Gf.Vec3f(0.0, 0.0, 0.0))
-
-        if not root.HasAPI(UsdPhysics.MassAPI):
-            UsdPhysics.MassAPI.Apply(root)
-        mass_api = UsdPhysics.MassAPI(root)
-        mass_api.CreateMassAttr(float(M0609_TEDDY_MASS_KG))
-        local_scale = _xform_scale_product(root)
-        local_com_z = (M0609_TEDDY_PROXY_HEIGHT_M * 0.5) / max(1.0e-6, float(local_scale[2]))
-        mass_api.CreateCenterOfMassAttr(Gf.Vec3f(0.0, 0.0, float(local_com_z)))
-
-        colliders = 0
-        for child in Usd.PrimRange(root):
-            if str(child.GetPath()) == root_path:
-                continue
-            prim_type = child.GetTypeName()
-            if prim_type not in ("Mesh", "Cube", "Sphere", "Cylinder", "Capsule"):
-                continue
-            if not child.HasAPI(UsdPhysics.CollisionAPI):
-                UsdPhysics.CollisionAPI.Apply(child)
-            UsdPhysics.CollisionAPI(child).CreateCollisionEnabledAttr(True)
-            if prim_type == "Mesh":
-                try:
-                    mesh_collision = UsdPhysics.MeshCollisionAPI.Apply(child)
-                    mesh_collision.CreateApproximationAttr().Set("convexHull")
-                except Exception as exc:
-                    print(f"  [SAFE GRIP WARN] MeshCollisionAPI failed: {child.GetPath()} / {exc}")
-            _apply_physics_material(str(child.GetPath()), target_material, "target_material")
-            colliders += 1
-
-        proxy_path = _ensure_teddy_bbox_proxy(root_path, target_material)
-        print(
-            f"  [SAFE GRIP] teddy={root_path} mass={M0609_TEDDY_MASS_KG:.3f}kg "
-            f"colliders={colliders} proxy={proxy_path}"
-        )
-
-
 def load_scene_usd():
     print("\n" + "=" * 60)
     print("[1.LOAD] integration_first.usd 로드")
@@ -1540,13 +1490,30 @@ class FileCommandInterface:
             if frame not in ("world", "robot_local", "base", "base_link"):
                 raise RuntimeError(f"Unsupported command frame={frame!r}. Use 'world' or 'robot_local'.")
             close_positions, close_source = parse_gripper_close_from_payload(payload)
-            width_status = gripper_width_status_from_payload(payload)
             is_gripper_only = mode in ("gripper_only", "set_gripper", "gripper")
             is_arm_joint_mode = mode in ARM_JOINT_COMMAND_MODES or mode in ARM_JOINT_QUERY_MODES
             is_pick_close_only = mode in PICK_CLOSE_ONLY_MODES
+            is_move_only = mode in MOVE_ONLY_MODES
             if is_gripper_only or is_arm_joint_mode:
                 start = None
                 end = None
+            elif is_move_only:
+                start = None
+                end = _parse_vec3(
+                    _first_present(
+                        payload,
+                        [
+                            "target_position",
+                            "target",
+                            "goal",
+                            "goal_position",
+                            "pick_position",
+                            "position",
+                            "end",
+                        ],
+                    ),
+                    "target_position",
+                )
             elif is_pick_close_only:
                 start = _parse_vec3(
                     payload.get("start")
@@ -1565,13 +1532,6 @@ class FileCommandInterface:
                 f"end={_format_np(end) if end is not None else None}, "
                 f"gripper_close={_format_np(close_positions)} ({close_source})"
             )
-            if width_status:
-                print(
-                    "  [GRIPPER WIDTH] requested="
-                    f"{width_status['requested_gripper_width_m'] * 1000.0:.1f}mm, "
-                    f"effective={width_status['effective_gripper_width_m'] * 1000.0:.1f}mm, "
-                    f"margin={width_status['gripper_contact_margin_m'] * 1000.0:.1f}mm"
-                )
             return {
                 "id": command_id,
                 "mode": mode,
@@ -1580,7 +1540,6 @@ class FileCommandInterface:
                 "end": end,
                 "gripper_close": close_positions,
                 "gripper_close_source": close_source,
-                "gripper_width_status": width_status,
                 "raw": payload,
             }
         except Exception as exc:
@@ -1640,9 +1599,6 @@ def main():
         initialize_robot(robot, my_world)
         for _ in range(30):
             my_world.step(render=True)
-        configure_safe_grip_physics()
-        for _ in range(5):
-            my_world.step(render=True)
 
         controller = PickPlaceController(
             name="m0609_coord_only_pick_place_controller",
@@ -1659,6 +1615,18 @@ def main():
         if SYNC_MOTION_POLICY_BASE_TO_WORLD:
             sync_motion_policy_base_to_world(controller, verbose=SYNC_MOTION_POLICY_DEBUG)
 
+        move_controller = RMPFlowController(
+            name="m0609_move_only_controller",
+            robot_articulation=robot,
+            urdf_path=M0609_URDF_PATH,
+            robot_description_path=M0609_DESCRIPTION_PATH,
+            rmpflow_config_path=M0609_RMPFLOW_CONFIG_PATH,
+            end_effector_frame_name=EE_LINK_NAME,
+        )
+        print("  [OK] RMPFlow move-only controller created")
+        if SYNC_MOTION_POLICY_BASE_TO_WORLD:
+            sync_motion_policy_base_to_world(move_controller, verbose=SYNC_MOTION_POLICY_DEBUG)
+
         command_interface = FileCommandInterface()
         ee_pos, _ = robot.end_effector.get_world_pose()
         print("\n" + "=" * 60)
@@ -1670,11 +1638,6 @@ def main():
         print(f"  EE initial       = {_format_np(ee_pos)}")
         print(f"  EE offset        = {_format_np(EE_OFFSET)}")
         print(f"  closed joint     = {_format_np(GRIPPER_CLOSE)}")
-        print(f"  target width     = {M0609_TARGET_OBJECT_WIDTH_M * 1000.0:.1f} mm")
-        print(f"  gripper margin   = {GRIPPER_CONTACT_MARGIN_M * 1000.0:.1f} mm")
-        print(f"  target friction  = static {TARGET_STATIC:.2f}, dynamic {TARGET_DYNAMIC:.2f}")
-        print(f"  finger friction  = static {FINGER_STATIC:.2f}, dynamic {FINGER_DYNAMIC:.2f}")
-        print(f"  teddy mass       = {M0609_TEDDY_MASS_KG:.3f} kg")
         try:
             arm_status = get_arm_joint_status(robot)
             print(f"  arm joint names  = {arm_status['arm_joint_names']}")
@@ -1690,7 +1653,7 @@ def main():
             print(f"  base_link world  = {_format_np(base_world)}")
         except Exception as exc:
             print(f"  base_link world  = unavailable ({exc})")
-        print("  command JSON     = {'mode':'coord_only','frame':'world','start':[x,y,z],'end':[x,y,z]} | {'mode':'joint_control','arm_joints_deg':[0,-20,35,0,45,0]} | {'mode':'joint_control','joint_index':3,'joint_deg':45}")
+        print("  command JSON     = {'mode':'coord_only','frame':'world','start':[x,y,z],'end':[x,y,z]} | {'mode':'move_only','frame':'world','target_position':[x,y,z]} | {'mode':'joint_control','arm_joints_deg':[0,-20,35,0,45,0]}")
         print("  controller/RMPFlow base pose is synced to base_link WORLD pose before motion")
 
         if PICK_LOAD_AUTO_PLAY:
@@ -1705,10 +1668,12 @@ def main():
         active_cmd = None
         picking_position = None
         placing_position = None
+        pre_place_position = None
         pick_settle_started_at = None
         pick_settle_done = False
         grip_hold_started_at = None
         grip_hold_done = False
+        release_done_started_at = None
         last_debug_log_time = 0.0
         last_status_time = 0.0
         manual_status_hold_until = 0.0
@@ -1805,7 +1770,6 @@ def main():
                             "gripper_close_source": incoming.get("gripper_close_source", "default"),
                             "gripper_hold_steps": hold_steps,
                             "message": "gripper width command applied",
-                            **incoming.get("gripper_width_status", {}),
                             **gripper_status,
                         }
                         for key in (
@@ -1829,7 +1793,65 @@ def main():
                             error=str(exc),
                             gripper_close=np.array(gripper_close_positions, dtype=float).tolist(),
                             gripper_close_source=incoming.get("gripper_close_source", "default"),
-                            **incoming.get("gripper_width_status", {}),
+                        )
+                    manual_status_hold_until = time.time() + MANUAL_STATUS_HOLD_SEC
+                    continue
+
+                if mode in MOVE_ONLY_MODES:
+                    print("\n" + "=" * 60)
+                    print("[MOVE ONLY COMMAND] move EE to a single coordinate target")
+                    print("=" * 60)
+                    raw_payload = incoming.get("raw", {})
+                    try:
+                        target_position, _ = coordinate_to_pick_drop(
+                            incoming["end"],
+                            incoming["end"],
+                            frame=incoming.get("frame", COORD_INPUT_FRAME),
+                        )
+                        target_is_ee = _payload_bool(
+                            raw_payload,
+                            ["target_is_end_effector", "end_effector_target", "target_is_ee"],
+                            default=False,
+                        )
+                        print(f"  command frame      = {incoming.get('frame', COORD_INPUT_FRAME)}")
+                        print(f"  raw target         = {_format_np(incoming['end'])}")
+                        print(f"  target WORLD       = {_format_np(target_position)}")
+                        print(f"  target EE WORLD    = {_format_np(target_position if target_is_ee else target_position + EE_OFFSET)}")
+                        command_interface.publish_status(
+                            state="move_running",
+                            id=incoming["id"],
+                            mode=mode,
+                            frame=incoming.get("frame", COORD_INPUT_FRAME),
+                            target_position_world=target_position.tolist(),
+                            target_is_end_effector=target_is_ee,
+                        )
+                        result = apply_move_only_command(
+                            robot,
+                            my_world,
+                            move_controller,
+                            target_position,
+                            raw_payload,
+                        )
+                        print(
+                            f"  [MOVE ONLY DONE] error={float(result.get('move_error_m') or 0.0)*1000.0:.1f}mm "
+                            f"steps={result.get('move_steps')}"
+                        )
+                        command_interface.publish_status(
+                            state="move_done",
+                            id=incoming["id"],
+                            frame=incoming.get("frame", COORD_INPUT_FRAME),
+                            message="move-only coordinate motion completed",
+                            **result,
+                        )
+                    except Exception as exc:
+                        print(f"  [MOVE ONLY ERROR] {exc}")
+                        traceback.print_exc()
+                        command_interface.publish_status(
+                            state="move_error",
+                            id=incoming["id"],
+                            mode=mode,
+                            frame=incoming.get("frame", COORD_INPUT_FRAME),
+                            error=str(exc),
                         )
                     manual_status_hold_until = time.time() + MANUAL_STATUS_HOLD_SEC
                     continue
@@ -1840,6 +1862,26 @@ def main():
                 picking_position, placing_position = coordinate_to_pick_drop(
                     incoming["start"], incoming["end"], frame=incoming.get("frame", COORD_INPUT_FRAME)
                 )
+                raw_payload = incoming.get("raw", {})
+                pre_place_input = _first_present(
+                    raw_payload,
+                    [
+                        "pre_place_position",
+                        "place_waypoint_position",
+                        "place_via_position",
+                        "via_position",
+                    ],
+                )
+                pre_place_position = _parse_optional_vec3(
+                    pre_place_input,
+                    "pre_place_position",
+                )
+                if pre_place_position is not None:
+                    pre_place_position, _ = coordinate_to_pick_drop(
+                        pre_place_position,
+                        placing_position,
+                        frame=incoming.get("frame", COORD_INPUT_FRAME),
+                    )
                 print("\n" + "=" * 60)
                 print("[COORD COMMAND] WORLD target start")
                 print("=" * 60)
@@ -1848,6 +1890,8 @@ def main():
                 print(f"  raw end            = {_format_np(incoming['end'])}")
                 print(f"  controller pick WORLD = {_format_np(picking_position)}")
                 print(f"  controller drop WORLD = {_format_np(placing_position)}")
+                if pre_place_position is not None:
+                    print(f"  controller pre-place WORLD = {_format_np(pre_place_position)}")
                 try:
                     print(f"  pick in robot local   = {_format_np(world_to_robot_local_xyz(picking_position))}  # debug only")
                     print(f"  drop in robot local   = {_format_np(world_to_robot_local_xyz(placing_position))}  # debug only")
@@ -1872,6 +1916,7 @@ def main():
                 pick_settle_done = False
                 grip_hold_started_at = None
                 grip_hold_done = False
+                release_done_started_at = None
                 last_debug_log_time = 0.0
                 command_interface.publish_status(
                     state="running",
@@ -1882,9 +1927,9 @@ def main():
                     end=incoming["end"].tolist(),
                     pick_position_world=picking_position.tolist(),
                     drop_position_world=placing_position.tolist(),
+                    pre_place_position_world=None if pre_place_position is None else pre_place_position.tolist(),
                     gripper_close=incoming.get("gripper_close", GRIPPER_CLOSE.copy()).tolist(),
                     gripper_close_source=incoming.get("gripper_close_source", "default"),
-                    **incoming.get("gripper_width_status", {}),
                 )
 
             if not my_world.is_playing():
@@ -1974,7 +2019,6 @@ def main():
                     gripper_close_source=None if active_cmd is None else active_cmd.get("gripper_close_source", "default"),
                     current_event=event,
                     message="pick position reached and gripper closed",
-                    **(active_cmd.get("gripper_width_status", {}) if active_cmd is not None else {}),
                     **gripper_status,
                 )
                 active = False
@@ -1982,15 +2026,25 @@ def main():
                 active_cmd = None
                 picking_position = None
                 placing_position = None
+                pre_place_position = None
+                release_done_started_at = None
                 manual_status_hold_until = time.time() + MANUAL_STATUS_HOLD_SEC
                 continue
 
             if SYNC_MOTION_POLICY_BASE_TO_WORLD and SYNC_MOTION_POLICY_BASE_EVERY_STEP:
                 sync_motion_policy_base_to_world(controller, verbose=False)
 
+            controller_placing_position = placing_position_with_pre_place_waypoint(
+                controller,
+                event,
+                picking_position,
+                placing_position,
+                pre_place_position,
+            )
+
             actions = controller.forward(
                 picking_position=picking_position,
-                placing_position=placing_position,
+                placing_position=controller_placing_position,
                 current_joint_positions=current_joints,
                 end_effector_offset=EE_OFFSET,
             )
@@ -1998,6 +2052,8 @@ def main():
 
             if RELEASE_FORCE_OPEN_GRIPPER and event >= RELEASE_OPEN_EVENT:
                 open_gripper(robot)
+                if release_done_started_at is None:
+                    release_done_started_at = time.time()
 
             now = time.time()
             if now - last_debug_log_time > 0.25:
@@ -2005,12 +2061,31 @@ def main():
                 print(
                     f"  [COORD RUN event={event}] "
                     f"pick_WORLD={_format_np(picking_position)} drop_WORLD={_format_np(placing_position)} "
+                    f"pre_place_WORLD={_format_np(pre_place_position) if pre_place_position is not None else None} "
                     f"ee_WORLD={_format_np(ee_pos)}"
                 )
                 last_debug_log_time = now
 
-            if controller.is_done():
-                print("\n[COORD DONE] controller finished. Opening gripper and settling.")
+            release_done_elapsed = (
+                0.0
+                if release_done_started_at is None
+                else time.time() - release_done_started_at
+            )
+            release_fallback_done = (
+                COORD_DONE_FALLBACK_ON_RELEASE
+                and release_done_started_at is not None
+                and release_done_elapsed >= COORD_DONE_AFTER_RELEASE_SEC
+            )
+            controller_done = controller.is_done()
+
+            if controller_done or release_fallback_done:
+                completion_reason = (
+                    "controller_done" if controller_done else "release_open_fallback"
+                )
+                print(
+                    "\n[COORD DONE] controller finished. Opening gripper and settling."
+                    f" reason={completion_reason}"
+                )
                 if RELEASE_FORCE_OPEN_GRIPPER:
                     force_open_gripper_for_release(robot, my_world, steps=RELEASE_OPEN_HOLD_STEPS, verbose=True)
                 for _ in range(POST_DROP_SETTLE_STEPS):
@@ -2024,6 +2099,10 @@ def main():
                     frame=None if active_cmd is None else active_cmd.get("frame", COORD_INPUT_FRAME),
                     pick_position_world=picking_position.tolist(),
                     drop_position_world=placing_position.tolist(),
+                    pre_place_position_world=None if pre_place_position is None else pre_place_position.tolist(),
+                    current_event=event,
+                    completion_reason=completion_reason,
+                    release_done_elapsed_sec=release_done_elapsed,
                     message="coordinate-only pick/drop motion completed",
                 )
                 active = False
@@ -2031,6 +2110,9 @@ def main():
                 active_cmd = None
                 picking_position = None
                 placing_position = None
+                pre_place_position = None
+                release_done_started_at = None
+                manual_status_hold_until = time.time() + MANUAL_STATUS_HOLD_SEC
                 controller.reset()
                 open_gripper(robot)
 

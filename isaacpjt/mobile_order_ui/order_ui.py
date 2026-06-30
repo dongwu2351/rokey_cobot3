@@ -139,7 +139,7 @@ def normalize_goal(goal: dict[str, Any], label: str) -> dict[str, Any]:
 
     for key in optional_string_keys:
         if key in goal:
-            normalized[key] = str(goal[key])
+            normali11ed[key] = str(goal[key])
 
     return normalized
 
@@ -151,6 +151,19 @@ def normalize_position(position: dict[str, Any], label: str) -> dict[str, Any]:
             "y": float(position["y"]),
             "z": float(position.get("z", 0.0)),
         }
+    except (KeyError, TypeError, ValueError) as error:
+        raise ValueError(f"{label} 위치 형식이 올바르지 않습니다.") from error
+
+
+def normalize_xy_or_xyz_position(position: dict[str, Any], label: str) -> dict[str, Any]:
+    try:
+        normalized = {
+            "x": float(position["x"]),
+            "y": float(position["y"]),
+        }
+        if position.get("z") is not None:
+            normalized["z"] = float(position["z"])
+        return normalized
     except (KeyError, TypeError, ValueError) as error:
         raise ValueError(f"{label} 위치 형식이 올바르지 않습니다.") from error
 
@@ -231,6 +244,36 @@ def object_pick_position(
     return normalize_position(position, f"{object_id} pick_position")
 
 
+def object_pre_place_position(
+    object_id: str,
+    info: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    data = info if info is not None else object_info(object_id)
+    position = data.get("pre_place_position")
+    if position is None:
+        return None
+    if not isinstance(position, dict):
+        raise ValueError(f"{object_id} pre_place_position 형식이 올바르지 않습니다.")
+    return normalize_xy_or_xyz_position(position, f"{object_id} pre_place_position")
+
+
+def object_drop_position(
+    object_id: str,
+    info: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    data = info if info is not None else object_info(object_id)
+    position = (
+        data.get("drop_position")
+        or data.get("tray_drop_position")
+        or data.get("placing_position")
+    )
+    if position is None:
+        return None
+    if not isinstance(position, dict):
+        raise ValueError(f"{object_id} drop_position 형식이 올바르지 않습니다.")
+    return normalize_position(position, f"{object_id} drop_position")
+
+
 def load_object_products() -> dict[str, dict[str, Any]]:
     objects = load_objects()
     products: dict[str, dict[str, Any]] = {}
@@ -242,7 +285,7 @@ def load_object_products() -> dict[str, dict[str, Any]]:
 
         display_name = object_display_name(object_id, info)
         vision_text = object_vision_text(object_id, info)
-        products[object_id] = {
+        product = {
             "name": display_name,
             "short_name": display_name,
             "description": str(info.get("description", "비전 인식 후 피킹할 물체")),
@@ -258,6 +301,13 @@ def load_object_products() -> dict[str, dict[str, Any]]:
             "pick_position": object_pick_position(object_id, info),
             "gripper_width_m": float(info.get("gripper_width_m", 0.05)),
         }
+        pre_place_position = object_pre_place_position(object_id, info)
+        if pre_place_position is not None:
+            product["pre_place_position"] = pre_place_position
+        drop_position = object_drop_position(object_id, info)
+        if drop_position is not None:
+            product["drop_position"] = drop_position
+        products[object_id] = product
 
     return products
 
@@ -528,6 +578,14 @@ def create_order(
             pick_position,
             f"{object_id} pick_position",
         )
+        pre_place_position = product.get("pre_place_position")
+        if pre_place_position is not None:
+            if not isinstance(pre_place_position, dict):
+                raise ValueError(f"{object_id} pre_place_position 형식이 올바르지 않습니다.")
+            pre_place_position = normalize_xy_or_xyz_position(
+                pre_place_position,
+                f"{object_id} pre_place_position",
+            )
 
         item = {
             "product_id": product_id,
@@ -539,6 +597,8 @@ def create_order(
             "total_price": unit_price * quantity,
             "pick_position": pick_position,
         }
+        if pre_place_position is not None:
+            item["pre_place_position"] = pre_place_position
         items.append(item)
 
         if product.get("object_id"):
@@ -557,6 +617,8 @@ def create_order(
             "position": pick_position,
             "gripper_width_m": float(product.get("gripper_width_m", 0.05)),
         }
+        if pre_place_position is not None:
+            pick_target["pre_place_position"] = pre_place_position
         sequence_index = len(object_sequence) + 1
         object_sequence.append(
             {
@@ -607,6 +669,7 @@ def create_order(
                 "quantity": quantity,
                 "pick_position": pick_position,
                 "pick_target": pick_target,
+                "pre_place_position": pre_place_position,
                 "drop_position": product.get("drop_position"),
                 "gripper_width_m": float(product.get("gripper_width_m", 0.05)),
             }

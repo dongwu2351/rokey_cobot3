@@ -12,7 +12,7 @@
     "station_1": {
       "name": "물체 집기 접근 위치",
       "goal": {
-        "x": -2.8,
+        "x": -3.0,
         "y": 10.21,
         "z": 0.0,
         "yaw_deg": 0.0
@@ -21,19 +21,24 @@
   },
   "objects": {
     "object_1": {
-      "name": "pencil case",
-      "display_name": "pencil case",
-      "vision_text": "pencil case",
+      "name": "물체 1",
+      "display_name": "물체 1",
+      "vision_text": "연필 케이스",
       "approach_station_id": "station_1",
+      "gripper_width_m": 0.05,
       "position": {
         "x": -2.599,
         "y": 10.313,
-        "z": 0.625
+        "z": 0.57
       },
       "pick_position": {
         "x": -2.599,
         "y": 10.313,
-        "z": 0.625
+        "z": 0.57
+      },
+      "pre_place_position": {
+        "x": -3.063094241911141,
+        "y": 10.638318889182141
       }
     }
   }

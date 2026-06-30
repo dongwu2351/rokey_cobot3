@@ -19,6 +19,7 @@ __all__ = [
     "VisionProvider",
     "YoloeSegmentationClient",
     "box_coordinate_result_to_dict",
+    "box_debug_report_to_dict",
     "calibrate_camera_translation_from_reference",
     "camera_world_calibration_to_dict",
     "camera_point_to_world",
@@ -29,6 +30,8 @@ __all__ = [
     "estimate_box_world_from_images",
     "estimate_surface_slice_world",
     "pixel_to_world_on_z_plane",
+    "format_box_debug_report",
+    "print_box_debug_report",
     "save_segmentation_overlay",
     "surface_slice_to_dict",
 ]
@@ -76,6 +79,21 @@ def __getattr__(name: str):
         globals()["SurfaceSliceEstimate"] = SurfaceSliceEstimate
         globals()["estimate_surface_slice_world"] = estimate_surface_slice_world
         globals()["surface_slice_to_dict"] = surface_slice_to_dict
+        return globals()[name]
+    if name in {
+        "box_debug_report_to_dict",
+        "format_box_debug_report",
+        "print_box_debug_report",
+    }:
+        from .box_debug_report import (
+            box_debug_report_to_dict,
+            format_box_debug_report,
+            print_box_debug_report,
+        )
+
+        globals()["box_debug_report_to_dict"] = box_debug_report_to_dict
+        globals()["format_box_debug_report"] = format_box_debug_report
+        globals()["print_box_debug_report"] = print_box_debug_report
         return globals()[name]
     if name in {
         "BboxCenterEstimate",

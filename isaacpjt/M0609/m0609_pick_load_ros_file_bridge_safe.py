@@ -85,7 +85,20 @@ class M0609PickLoadFileBridge(Node):
             "set_gripper",
             "gripper",
         }
-        if mode not in non_pick_modes:
+        move_only_modes = {
+            "move_only",
+            "move_to",
+            "ee_move",
+            "end_effector_move",
+            "return_to_pick",
+        }
+        if mode in move_only_modes:
+            self._validate_vector(
+                payload,
+                ("target_position", "target", "goal", "goal_position", "pick_position", "position", "end"),
+                "target_position",
+            )
+        elif mode not in non_pick_modes:
             self._validate_vector(payload, ("start", "start_position", "pick", "pick_position"), "start")
             self._validate_vector(payload, ("end", "goal", "goal_position", "place", "place_position"), "end")
         payload["bridge_received_time"] = time.time()
