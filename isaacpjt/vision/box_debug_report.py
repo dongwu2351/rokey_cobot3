@@ -8,6 +8,7 @@ from typing import Any, Sequence
 import numpy as np
 
 from .surface_slice_pick import SurfaceSliceEstimate, surface_slice_to_dict
+from .surface_slice_size import surface_slice_size_to_dict
 
 
 def _array_to_list(values: Sequence[float] | np.ndarray | None) -> list[float] | None:
@@ -187,6 +188,28 @@ def _surface_slice_debug_dict(live) -> dict[str, object] | None:
     return data
 
 
+def _surface_slice_size_debug_dict(live) -> dict[str, object] | None:
+    measurement = getattr(live.result, "surface_slice_size_measurement", None)
+    if measurement is None:
+        return None
+    data = surface_slice_size_to_dict(measurement)
+    data.update(
+        {
+            "size_rule": (
+                "Measure only the top surface slice: valid selected-mask points "
+                "with world_z >= max_world_z_m - slice_tolerance_m."
+            ),
+            "axis_aligned_rule": (
+                "World X/Y min-max extent of the top slice, sensitive to object yaw."
+            ),
+            "pca_rule": (
+                "Principal-axis length/width of the top slice, better for rotated objects."
+            ),
+        }
+    )
+    return data
+
+
 def _xy_compare_dict(live) -> dict[str, object] | None:
     result = live.result
     if result.reference_world_xyz_m is None:
@@ -212,6 +235,7 @@ def box_debug_report_to_dict(live) -> dict[str, object]:
     depth_arr = np.asarray(live.depth_m)
     depth_shape = depth_arr.shape[:2] if depth_arr.ndim >= 2 else None
     surface_slice = _surface_slice_debug_dict(live)
+    surface_size = _surface_slice_size_debug_dict(live)
     center_point = _safe_bbox_center_debug_dict(live)
     return {
         "status": "ok",
@@ -233,6 +257,7 @@ def box_debug_report_to_dict(live) -> dict[str, object]:
         "detection": _detection_dict(live),
         "bbox_center_point": center_point,
         "segmentation_surface_slice": surface_slice,
+        "surface_slice_size_measurement": surface_size,
         "final_estimate": {
             "estimate_mode": result.estimate_mode,
             "camera_ray_convention": result.camera_ray_convention,
@@ -255,6 +280,7 @@ def format_box_debug_report(live) -> str:
     camera_to_world = report["camera_to_world"]
     center = report["bbox_center_point"]
     surface = report["segmentation_surface_slice"]
+    surface_size = report["surface_slice_size_measurement"]
     final = report["final_estimate"]
     xy_compare = report["xy_compare"]
 
@@ -317,6 +343,22 @@ def format_box_debug_report(live) -> str:
                 f"surface_pick_local_camera_xyz_m: {_format_vec(surface['local_camera_xyz_m'])}",
                 f"surface_pick_world_xyz_m       : {_format_vec(surface['world_xyz_m'])}",
                 f"xy_rule                        : {surface['xy_selection_rule']}",
+            ]
+        )
+
+    if surface_size is not None:
+        lines.extend(
+            [
+                "",
+                "[surface slice size]",
+                f"axis_aligned_size_xy_m        : {_format_vec(surface_size['axis_aligned_size_xy_m'])}",
+                f"axis_aligned_size_xy_mm       : {_format_vec(surface_size['axis_aligned_size_xy_mm'], 3)}",
+                f"axis_aligned_diagonal_xy_m    : {surface_size['axis_aligned_diagonal_xy_m']:.9f}",
+                f"pca_size_xy_m                 : {_format_vec(surface_size['pca_size_xy_m'])}",
+                f"pca_size_xy_mm                : {_format_vec(surface_size['pca_size_xy_mm'], 3)}",
+                f"pca_major_axis_angle_deg      : {surface_size['pca_major_axis_angle_deg']:.3f}",
+                f"slice_pixel_bbox_uv           : {_format_vec(surface_size['slice_pixel_bbox_uv'], 2)}",
+                f"size_rule                     : {surface_size['size_rule']}",
             ]
         )
 

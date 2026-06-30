@@ -5,8 +5,10 @@ from __future__ import annotations
 
 from pathlib import Path
 from types import SimpleNamespace
+import tempfile
 import sys
 
+import cv2
 import numpy as np
 
 try:
@@ -15,6 +17,7 @@ try:
         choose_box_detection,
         estimate_box_world_from_images,
         resolve_camera_pose_world,
+        save_debug_overlay,
     )
     from .box_debug_report import box_debug_report_to_dict, format_box_debug_report
     from .frames import FrameTransform
@@ -28,6 +31,7 @@ except ImportError:
         choose_box_detection,
         estimate_box_world_from_images,
         resolve_camera_pose_world,
+        save_debug_overlay,
     )
     from vision.box_debug_report import box_debug_report_to_dict, format_box_debug_report
     from vision.frames import FrameTransform
@@ -106,6 +110,8 @@ def test_image_center_selection_and_surface_slice_coordinate() -> None:
         raise AssertionError(
             f"world={result.predicted_object_world_xyz_m} expected={expected}"
         )
+    if result.surface_slice_size_measurement is None:
+        raise AssertionError("surface_slice_size_measurement is missing")
 
 
 def test_select_fallback_highest_confidence_when_threshold_has_no_candidate() -> None:
@@ -214,12 +220,51 @@ def test_debug_report_includes_detection_center_and_surface_slice_details() -> N
             raise AssertionError(f"debug report missing {required_text!r}")
 
 
+def test_save_overlay_highest_confidence_draws_only_highest_detection() -> None:
+    image_rgb = np.zeros((40, 40, 3), dtype=np.uint8)
+
+    def detection_with_mask(confidence: float, center_uv: tuple[float, float]) -> SegmentationDetection:
+        u, v = center_uv
+        mask = np.zeros((40, 40), dtype=np.uint8)
+        mask[int(round(v)), int(round(u))] = 1
+        return SegmentationDetection(
+            label="box",
+            confidence=float(confidence),
+            class_id=0,
+            bbox_xyxy=(u - 1.0, v - 1.0, u + 1.0, v + 1.0),
+            mask_center_uv=(float(u), float(v)),
+            mask_area_px=1,
+            mask=mask,
+        )
+
+    low = detection_with_mask(0.10, (2.0, 30.0))
+    high = detection_with_mask(0.90, (30.0, 10.0))
+    with tempfile.TemporaryDirectory() as temp_dir:
+        output = Path(temp_dir) / "highest_overlay.png"
+        save_debug_overlay(
+            image_rgb=image_rgb,
+            detections=[low, high],
+            result=None,
+            output=output,
+            overlay_mode="highest-confidence",
+        )
+        saved_bgr = cv2.imread(str(output), cv2.IMREAD_COLOR)
+        if saved_bgr is None:
+            raise AssertionError("saved overlay image could not be read")
+        saved_rgb = cv2.cvtColor(saved_bgr, cv2.COLOR_BGR2RGB)
+        if np.any(saved_rgb[30, 2] != 0):
+            raise AssertionError("low-confidence detection was drawn")
+        if not np.any(saved_rgb[10, 30] != 0):
+            raise AssertionError("highest-confidence detection was not drawn")
+
+
 def main() -> int:
     test_image_center_selection_and_surface_slice_coordinate()
     test_select_fallback_highest_confidence_when_threshold_has_no_candidate()
     test_camera_pose_auto_falls_back_to_tf_without_isaac_context()
     test_manual_pose_source_requires_override()
     test_debug_report_includes_detection_center_and_surface_slice_details()
+    test_save_overlay_highest_confidence_draws_only_highest_detection()
     print("box_coordinate_estimator_synthetic_ok")
     return 0
 

@@ -36,6 +36,22 @@ DEFAULT_M0609_COMMAND_FILE = Path("/tmp/m0609_pick_load_command.json")
 DEFAULT_M0609_STATUS_FILE = Path("/tmp/m0609_pick_load_status.json")
 DEFAULT_ORDER_TOPIC = "/order_request"
 DEFAULT_VISION_REQUEST_TOPIC = "/vision_request"
+DEFAULT_VISION_RESULT_OUTPUT_DIR = Path(
+    os.environ.get(
+        "VISION_RESULT_OUTPUT_DIR",
+        str(Path(__file__).resolve().parent / "vision" / "vlm_test"),
+    )
+)
+DEFAULT_SAVE_VISION_RESULT = os.environ.get("SAVE_VISION_RESULT", "1").strip().lower() not in {
+    "0",
+    "false",
+    "no",
+    "off",
+}
+DEFAULT_VISION_RESULT_OVERLAY_MODE = os.environ.get(
+    "VISION_RESULT_OVERLAY_MODE",
+    "highest-confidence",
+)
 DEFAULT_VISION_COMPARE_CLASSES = [
     item.strip()
     for item in os.environ.get("VISION_COMPARE_CLASSES", "box").split(",")
@@ -178,6 +194,14 @@ def make_command_id(prefix: str) -> str:
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     suffix = uuid.uuid4().hex[:6]
     return f"{prefix}_{timestamp}_{suffix}"
+
+
+def safe_filename_part(value: Any, fallback: str = "value") -> str:
+    text = "".join(
+        char if char.isalnum() or char in {"-", "_", "."} else "_"
+        for char in str(value)
+    ).strip("._-")
+    return text or fallback
 
 
 def _position_list_from_dict(data: dict[str, Any], label: str) -> list[float]:
@@ -691,6 +715,9 @@ class UiOrderNavigator(AmrNavigator):
         vision_compare_warmup_sec: float,
         vision_compare_lookup_timeout_sec: float,
         vision_debug_report: bool,
+        save_vision_result: bool,
+        vision_result_output_dir: Path,
+        vision_result_overlay_mode: str,
         poll_order_file: bool,
         pick_delay_sec: float,
         m0609_poll_sec: float,
@@ -716,6 +743,9 @@ class UiOrderNavigator(AmrNavigator):
             float(vision_compare_lookup_timeout_sec),
         )
         self.vision_debug_report = bool(vision_debug_report)
+        self.save_vision_result = bool(save_vision_result)
+        self.vision_result_output_dir = Path(vision_result_output_dir).expanduser()
+        self.vision_result_overlay_mode = str(vision_result_overlay_mode or "highest-confidence")
         self.poll_order_file_enabled = poll_order_file
         self.pick_delay_sec = max(0.1, float(pick_delay_sec))
         self.m0609_poll_sec = max(0.05, float(m0609_poll_sec))
@@ -770,7 +800,10 @@ class UiOrderNavigator(AmrNavigator):
             f"{self.vision_compare_before_approach}, "
             f"classes={self.vision_compare_classes}, "
             f"camera_pose_source={self.vision_camera_pose_source}, "
-            f"debug_report={self.vision_debug_report}"
+            f"debug_report={self.vision_debug_report}, "
+            f"save_result={self.save_vision_result}, "
+            f"output_dir={self.vision_result_output_dir}, "
+            f"overlay_mode={self.vision_result_overlay_mode}"
         )
         self.get_logger().info(
             f"publishing vision requests on {vision_request_topic}"
@@ -1004,6 +1037,14 @@ class UiOrderNavigator(AmrNavigator):
             estimate_mode="surface-slice",
             reference_world_xyz_m=actual,
         )
+        if self.save_vision_result:
+            try:
+                self._save_vision_compare_result(live, actual, pick_step)
+            except Exception as error:
+                self.get_logger().warning(
+                    f"failed to save vision result under vlm_test: {error}"
+                )
+
         if self.vision_debug_report:
             from vision.box_debug_report import print_box_debug_report
 
@@ -1027,6 +1068,87 @@ class UiOrderNavigator(AmrNavigator):
         print(line, flush=True)
         self.get_logger().info(
             f"{line} camera_pose_source={live.camera_pose_world_source}"
+        )
+
+    def _save_vision_compare_result(
+        self,
+        live,
+        actual_world_xyz_m: list[float],
+        pick_step: dict[str, Any],
+    ) -> None:
+        from vision.box_coordinate_estimator import (
+            detection_to_dict,
+            live_box_coordinate_result_to_dict,
+            save_debug_overlay,
+            write_result_json,
+        )
+        from vision.box_debug_report import box_debug_report_to_dict
+
+        output_dir = self.vision_result_output_dir
+        if not output_dir.is_absolute():
+            output_dir = Path.cwd() / output_dir
+        output_dir.mkdir(parents=True, exist_ok=True)
+
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        order_part = safe_filename_part(self.active_order_id or "order")
+        label_part = safe_filename_part(step_label(pick_step), "pick")
+        stem = f"main_ui_vision_{timestamp}_{order_part}_{label_part}"
+        overlay_path = output_dir / f"{stem}_overlay.png"
+        json_path = output_dir / f"{stem}_result.json"
+
+        saved_overlay = save_debug_overlay(
+            live.image_rgb,
+            live.result.detections,
+            live.result,
+            overlay_path,
+            overlay_mode=self.vision_result_overlay_mode,
+        )
+        overlay_detection = (
+            max(live.result.detections, key=lambda item: float(item.confidence))
+            if live.result.detections
+            else None
+        )
+        payload = live_box_coordinate_result_to_dict(live)
+        payload.update(
+            {
+                "runner": "main_ui_test",
+                "order_id": self.active_order_id,
+                "active_move_step": (
+                    status_step_summary(
+                        self.active_step,
+                        self.active_step_index,
+                        len(self.active_steps),
+                    )
+                    if self.active_step is not None
+                    else None
+                ),
+                "upcoming_pick_step": status_step_summary(
+                    pick_step,
+                    self.active_step_index + 1,
+                    len(self.active_steps),
+                ),
+                "actual_world_xyz_m": [float(value) for value in actual_world_xyz_m],
+                "actual_xy_m": [
+                    float(actual_world_xyz_m[0]),
+                    float(actual_world_xyz_m[1]),
+                ],
+                "overlay_path": str(saved_overlay),
+                "overlay_detection_mode": self.vision_result_overlay_mode,
+                "overlay_detection": (
+                    detection_to_dict(overlay_detection)
+                    if overlay_detection is not None
+                    else None
+                ),
+                "debug_report": box_debug_report_to_dict(live),
+            }
+        )
+        saved_json = write_result_json(payload, json_path)
+        print(
+            f"[VISION RESULT SAVED] json={saved_json} overlay={saved_overlay}",
+            flush=True,
+        )
+        self.get_logger().info(
+            f"saved vision result json={saved_json} overlay={saved_overlay}"
         )
 
     def _start_pick_step(self, step: dict[str, Any]) -> None:
@@ -1757,6 +1879,35 @@ def parse_args() -> argparse.Namespace:
         action="store_false",
         help="Do not print the detailed vision data-log report before fine approach.",
     )
+    parser.add_argument(
+        "--vision-result-output-dir",
+        type=Path,
+        default=DEFAULT_VISION_RESULT_OUTPUT_DIR,
+        help="Directory where pre-approach vision JSON/overlay results are saved.",
+    )
+    parser.add_argument(
+        "--vision-result-overlay-mode",
+        choices=("all", "selected", "highest-confidence"),
+        default=DEFAULT_VISION_RESULT_OVERLAY_MODE,
+        help=(
+            "Which detections are drawn in the saved vision overlay. "
+            "highest-confidence saves only the highest-confidence segmentation."
+        ),
+    )
+    vision_save_group = parser.add_mutually_exclusive_group()
+    vision_save_group.add_argument(
+        "--save-vision-result",
+        dest="save_vision_result",
+        action="store_true",
+        default=DEFAULT_SAVE_VISION_RESULT,
+        help="Save pre-approach vision JSON/overlay results under vlm_test.",
+    )
+    vision_save_group.add_argument(
+        "--no-save-vision-result",
+        dest="save_vision_result",
+        action="store_false",
+        help="Do not save pre-approach vision JSON/overlay results under vlm_test.",
+    )
     parser.add_argument("--no-file-poll", action="store_true")
     parser.add_argument(
         "--ignore-existing-order",
@@ -1855,6 +2006,9 @@ def main() -> None:
         vision_compare_warmup_sec=args.vision_compare_warmup_sec,
         vision_compare_lookup_timeout_sec=args.vision_compare_lookup_timeout_sec,
         vision_debug_report=args.vision_debug_report,
+        save_vision_result=args.save_vision_result,
+        vision_result_output_dir=args.vision_result_output_dir,
+        vision_result_overlay_mode=args.vision_result_overlay_mode,
         poll_order_file=not args.no_file_poll,
         pick_delay_sec=args.pick_delay,
         m0609_poll_sec=args.m0609_poll_sec,

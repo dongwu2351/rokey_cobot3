@@ -8,11 +8,13 @@ https://rainy-cream-352.notion.site/Isaac-Sim_-3_ST-381450ef7c5980da84b4f6d70861
 
 
 
-## 터미널별 빠른 실행 순서
+## 터미널별 실행 순서
 
-아래 순서가 가장 기본적인 실행 흐름입니다. 모든 터미널은 ROS 환경을 먼저 source한 뒤 실행합니다.
+아래 순서대로 각 터미널을 열어 실행합니다. ROS/Isaac 관련 터미널은 같은 ROS domain과 FastDDS profile을 사용합니다.
 
-모든 터미널 공통 준비:
+### 기존 실행 환경 정리
+
+새로 실행하기 전에 이전 프로세스와 `/tmp` bridge 파일을 정리합니다.
 
 ```bash
 cd ~/cobot3_ws
@@ -24,43 +26,139 @@ export ROS_LOCALHOST_ONLY=0
 export RMW_IMPLEMENTATION=rmw_fastrtps_cpp
 ```
 
-터미널 1: M0609 Isaac Sim + ROS 파일 브리지 실행
-
 ```bash
-cd ~/cobot3_ws
-./scripts/fk_run
+pkill -f nav_align_approach.py
+pkill -f main_vision_test.py
+pkill -f m0609_pick_load_ros_file_bridge_safe.py
+pkill -f m0609_pick_load_ros_file_bridge.py
 ```
 
-이 터미널이 `/m0609/pick_load_command`를 받아 `/tmp/m0609_pick_load_command.json`으로 넘기고, Isaac Sim에서 M0609 pick/load를 실제 수행합니다. AMR과 M0609 통합 실행을 하려면 이 터미널이 먼저 켜져 있어야 합니다.
+```bash
+rm -f /tmp/m0609_pick_load_command.json
+rm -f /tmp/m0609_pick_load_status.json
+rm -f /tmp/m0609_pick_load_status.json*.tmp
+rm -f /tmp/m0609_pick_load_command.json*.tmp
+```
 
+### 터미널 1: M0609 실행
 
-터미널 1-2: rviz2 실행
+```bash
+cd ~/cobot3_ws/isaacpjt/M0609
+export ISAACSIM_PATH=~/dev_ws/isaac_sim/isaacsim
+DISABLE_OTHER_ARTICULATIONS=0 bash run_m0609_pick_load_ros.sh
+```
+
+이 터미널이 `/m0609/pick_load_command`를 받아 `/tmp/m0609_pick_load_command.json`으로 넘기고, Isaac Sim에서 M0609 pick/load를 실제 수행합니다.
+
+### 터미널 2: RViz open
+
+```bash
+cd ~/cobot3_ws/isaacpjt
+
+source /opt/ros/humble/setup.bash
+source ~/IsaacSim-ros_workspaces/humble_ws/install/setup.bash
+source ~/cobot3_ws/install/setup.bash
+
+export ROS_DOMAIN_ID=0
+export ROS_LOCALHOST_ONLY=0
+export RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+export FASTRTPS_DEFAULT_PROFILES_FILE=~/IsaacSim-ros_workspaces/humble_ws/fastdds.xml
+export CARTER_MAP=~/IsaacSim-ros_workspaces/humble_ws/src/navigation/carter_navigation/maps/integration_cart_two.yaml
+
+ros2 launch carter_navigation carter_navigation_2d.launch.py map:=$CARTER_MAP
+```
+
+### 터미널 3: UI runner 실행
 
 ```bash
 source /opt/ros/humble/setup.bash
 source ~/IsaacSim-ros_workspaces/humble_ws/install/setup.bash
 source ~/cobot3_ws/install/setup.bash
 
-ros2 launch carter_navigation carter_navigation_2d.launch.py map:=/home/rokey/IsaacSim-ros_workspaces/humble_ws/src/navigation/carter_navigation/maps/integration_cart_two.yaml
+export ROS_DOMAIN_ID=0
+export ROS_LOCALHOST_ONLY=0
+export RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+export FASTRTPS_DEFAULT_PROFILES_FILE=~/IsaacSim-ros_workspaces/humble_ws/fastdds.xml
+
+cd ~/cobot3_ws
+python3 isaacpjt/main_ui_test.py --ignore-existing-order
+```
+
+`main_ui_test.py`는 Streamlit UI가 만든 `/tmp/mobile_manipulator_order.json`을 읽어 AMR route plan, vision 요청, M0609 pick/load 명령을 처리합니다.
+
+### 터미널 4: Streamlit UI 실행
+
+```bash
+source /opt/ros/humble/setup.bash
+source ~/IsaacSim-ros_workspaces/humble_ws/install/setup.bash
+source ~/cobot3_ws/install/setup.bash
+
+export ROS_DOMAIN_ID=0
+export ROS_LOCALHOST_ONLY=0
+export RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+export FASTRTPS_DEFAULT_PROFILES_FILE=~/IsaacSim-ros_workspaces/humble_ws/fastdds.xml
+
+cd ~/cobot3_ws
+python3 -m streamlit run isaacpjt/mobile_order_ui/order_ui.py --server.address 127.0.0.1 --server.port 8501
 ```
 
 
-터미널 2-A: AMR 이동 후 M0609 pick/load 통합 실행
+브라우저에서 `http://127.0.0.1:8501`로 접속합니다.
+
+
+
+
+
+
+
+
+
+
+
+#### 모듈/스크립트 직접 실행 방법 ####
+
+아래 명령들은 `~/cobot3_ws` 기준에서 ROS 환경과 `PYTHONPATH`를 먼저 맞춘 뒤 실행합니다. `navigation`, `vision`, `M0609`은 `isaacpjt` 폴더가 Python import root에 있어야 합니다.
+
+공통 준비:
 
 ```bash
-cd ~/cobot3_ws/isaacpjt
-python3 main_1st.py \
+cd ~/cobot3_ws
+source /opt/ros/humble/setup.bash
+source install/setup.bash
+export PYTHONPATH=$PWD/isaacpjt:${PYTHONPATH}
+export ROS_DOMAIN_ID=0
+export ROS_LOCALHOST_ONLY=0
+export RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+export FASTRTPS_DEFAULT_PROFILES_FILE=~/IsaacSim-ros_workspaces/humble_ws/fastdds.xml
+```
+
+navigation 모듈 실행:
+
+```bash
+python3 -m navigation \
+  --goal 3.779 4.773 90 \
+  --align-yaw 90 \
+  --fine-distance 0.80
+```
+
+vision TF/카메라 프레임 확인:
+
+```bash
+python3 -m vision.frames --world-frame world --camera-frame Camera --print-matrix
+```
+
+vision 캡처 스크립트 실행:
+
+```bash
+python3 isaacpjt/main_vision_test.py \
   --goal 3.779 4.773 90 \
   --align-yaw 90 \
   --fine-distance 0.80 \
-  --pick 4.907639 6.904580 0.252067 \
-  --drop 3.632485 6.064734 0.340 \
-  --frame world
+  --camera-joints-deg 0 0 90 0 90 0 \
+  --output-dir captures
 ```
 
-이 실행은 Nav2로 AMR을 이동시킨 뒤, 터미널 1의 M0609 bridge로 pick/load 명령을 보냅니다. Nav2, `/map`, `/clock`, `/chassis/odom`, `/amcl_pose`가 준비되어 있어야 합니다.
-
-터미널 2-B: M0609 pick/load만 단독 명령
+M0609 pick/load 명령 스크립트 실행:
 
 ```bash
 cd ~/cobot3_ws/isaacpjt/M0609
@@ -71,51 +169,32 @@ python3 send_pick_load_command.py \
   --gripper-width-m 0.05
 ```
 
-AMR 이동 없이 M0609 좌표 기반 pick/load만 테스트할 때 사용합니다. 터미널 2-A와 2-B는 목적에 따라 하나를 선택하면 됩니다.
-
-터미널 3: vision TF/카메라 프레임 확인
-
-```bash
-cd ~/cobot3_ws/isaacpjt
-python3 -m vision.frames --world-frame world --camera-frame Camera --print-matrix
-```
-
-RGB/depth 캡처까지 이어서 확인하려면:
-
-```bash
-cd ~/cobot3_ws/isaacpjt
-python3 main_vision_test.py \
-  --goal 3.779 4.773 90 \
-  --align-yaw 90 \
-  --fine-distance 0.80 \
-  --camera-joints-deg 0 0 90 0 90 0 \
-  --output-dir captures
-```
-
-터미널 4: M0609 ROS command/status 모니터링
+M0609 status 모니터링:
 
 ```bash
 cd ~/cobot3_ws/isaacpjt/M0609
 python3 monitor_pick_load_ros.py
 ```
 
-또는 ROS CLI로 직접 확인합니다.
+UI runner 스크립트 실행:
 
 ```bash
-ros2 topic echo /m0609/pick_load_command
-ros2 topic echo /m0609/pick_load_status
+cd ~/cobot3_ws
+python3 isaacpjt/main_ui_test.py --ignore-existing-order
 ```
 
-터미널 5: 색상 감지 노드 실행
+Streamlit UI 스크립트 실행:
 
 ```bash
-ros2 run cobot3 m0609_color_detector --ros-args \
-  -p rgb_topic:=/rgb \
-  -p color_id_topic:=/color_id \
-  -p show_debug:=false
+cd ~/cobot3_ws
+python3 -m streamlit run isaacpjt/mobile_order_ui/order_ui.py --server.address 127.0.0.1 --server.port 8501
 ```
 
-`/rgb`를 구독해서 `/color_id`를 발행합니다. `0=UNKNOWN`, `1=BLUE`, `2=GREEN`입니다.
+Python script에서 모듈 import 확인:
+
+```bash
+python3 -c "from navigation import AmrNavigator; from vision import VisionSnapshotClient; from M0609.robot_arm import PickLoadClient; print('modular imports OK')"
+```
 
 이 워크스페이스는 Isaac Sim 기반 M0609 로봇팔, AMR navigation, RGB/depth vision, UI 코드를 모듈화해서 사용하는 ROS2 프로젝트입니다.
 
@@ -223,31 +302,23 @@ python3 -m navigation --help
 
 M0609 로봇팔 제어는 ROS가 Isaac Sim 내부 객체를 직접 제어하는 구조가 아닙니다. ROS 노드는 `std_msgs/String` JSON 명령을 publish하고, 파일 브리지가 그 명령을 `/tmp` JSON 파일에 씁니다. Isaac Sim 쪽 `m0609_pick_load_modular_ros.py`가 파일을 polling해서 실제 pick/load, joint, gripper 명령을 수행합니다.
 
+
+
+
+
+
+
 ### 터미널 1: Isaac Sim + ROS 파일 브리지 실행
 
 권장 실행:
 
 ```bash
-cd ~/cobot3_ws
-./scripts/fk_run
+cd ~/cobot3_ws/isaacpjt/M0609
+export ISAACSIM_PATH=~/dev_ws/isaac_sim/isaacsim
+DISABLE_OTHER_ARTICULATIONS=0 bash run_m0609_pick_load_ros.sh
 ```
 
-`./scripts/fk_run`은 이전 M0609/navigation helper 프로세스와 `/tmp/m0609_pick_load_*` 파일을 정리한 뒤, `ISAACSIM_PATH`와 `DISABLE_OTHER_ARTICULATIONS=0`을 설정하고 `isaacpjt/M0609/run_m0609_pick_load_ros.sh`를 실행합니다.
-
-실제 실행 전에 적용될 경로와 환경만 확인하려면:
-
-```bash
-cd ~/cobot3_ws
-./scripts/fk_run --dry-run
-```
-
-짧은 명령 alias를 쓰고 싶으면 터미널마다 한 번 source합니다.
-
-```bash
-cd ~/cobot3_ws
-source scripts/fk_setup.bash
-fk_run
-```
+`run_m0609_pick_load_ros.sh`는 ROS 파일 브리지를 먼저 띄운 뒤 Isaac Python으로 `m0609_pick_load_modular_ros.py`를 실행합니다. 필요하면 `ISAACSIM_PATH`, `SCENE_USD`, command/status 파일 경로를 환경 변수로 바꿔 실행합니다.
 
 `run_m0609_pick_load_ros.sh`가 하는 일:
 
@@ -615,53 +686,6 @@ ROS 통신:
 | M0609 status | `/m0609/pick_load_status` | `std_msgs/String` JSON | Isaac 실행 상태 |
 | Color detector | `/color_id` | `std_msgs/Int32` | `0=UNKNOWN`, `1=BLUE`, `2=GREEN` |
 
-## 실행 순서 예시
-
-### M0609 pick/load 단독
-
-터미널 1:
-
-```bash
-cd ~/cobot3_ws
-source /opt/ros/humble/setup.bash
-source install/setup.bash
-./scripts/fk_run
-```
-
-터미널 2:
-
-```bash
-cd ~/cobot3_ws
-source /opt/ros/humble/setup.bash
-source install/setup.bash
-cd isaacpjt/M0609
-python3 send_pick_load_command.py --start 0.30 0.40 0.15 --end -0.50 0.00 0.60 --frame world
-```
-
-### AMR + M0609 통합
-
-터미널 1에서 M0609 bridge/Isaac 실행 후, 터미널 2:
-
-```bash
-cd ~/cobot3_ws
-source /opt/ros/humble/setup.bash
-source install/setup.bash
-export PYTHONPATH=$PWD/isaacpjt:${PYTHONPATH}
-cd isaacpjt
-python3 main_1st.py --goal 3.779 4.773 90 --pick 4.907639 6.904580 0.252067 --drop 3.632485 6.064734 0.340
-```
-
-### Vision frame 확인
-
-```bash
-cd ~/cobot3_ws
-source /opt/ros/humble/setup.bash
-source install/setup.bash
-export PYTHONPATH=$PWD/isaacpjt:${PYTHONPATH}
-cd isaacpjt
-python3 -m vision.frames --world-frame world --camera-frame Camera --print-matrix
-```
-
 ## 문제 해결
 
 ### `ModuleNotFoundError: No module named 'rclpy'`
@@ -700,8 +724,9 @@ echo $RMW_IMPLEMENTATION
 먼저 실행:
 
 ```bash
-cd ~/cobot3_ws
-./scripts/fk_run
+cd ~/cobot3_ws/isaacpjt/M0609
+export ISAACSIM_PATH=~/dev_ws/isaac_sim/isaacsim
+DISABLE_OTHER_ARTICULATIONS=0 bash run_m0609_pick_load_ros.sh
 ```
 
 ### Nav2 readiness timeout

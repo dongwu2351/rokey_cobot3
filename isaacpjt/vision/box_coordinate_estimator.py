@@ -38,6 +38,11 @@ try:
         estimate_surface_slice_world,
         surface_slice_to_dict,
     )
+    from .surface_slice_size import (
+        SurfaceSliceSizeMeasurement,
+        measure_surface_slice_size_world,
+        surface_slice_size_to_dict,
+    )
     from .vlm import SegmentationDetection, YoloeSegmentationClient
 except ImportError:
     package_root = Path(__file__).resolve().parents[1]
@@ -63,6 +68,11 @@ except ImportError:
         SurfaceSliceEstimate,
         estimate_surface_slice_world,
         surface_slice_to_dict,
+    )
+    from vision.surface_slice_size import (
+        SurfaceSliceSizeMeasurement,
+        measure_surface_slice_size_world,
+        surface_slice_size_to_dict,
     )
     from vision.vlm import SegmentationDetection, YoloeSegmentationClient
 
@@ -111,6 +121,7 @@ class BoxCoordinateResult:
     abs_delta_xyz_m: np.ndarray | None = None
     error_norm_m: float | None = None
     camera_world_calibration: CameraWorldCalibration | None = None
+    surface_slice_size_measurement: SurfaceSliceSizeMeasurement | None = None
     camera_ray_convention: str = "isaac-y-forward"
     depth_window_px: int = 5
     min_depth_m: float = 0.05
@@ -538,6 +549,17 @@ def estimate_box_world_from_images(
             slice_tolerance_m=slice_tolerance_m,
             camera_ray_convention=camera_ray_convention,
         )
+        size_measurement = measure_surface_slice_size_world(
+            image_rgb=image_arr[:, :, :3],
+            depth_m=depth_arr,
+            mask=selection.detection.mask,
+            camera_info=camera_info,
+            camera_pose_world=camera_pose_world,
+            min_depth_m=min_depth_m,
+            max_depth_m=max_depth_m,
+            slice_tolerance_m=slice_tolerance_m,
+            camera_ray_convention=camera_ray_convention,
+        )
     elif mode == "bbox-center":
         estimate = estimate_bbox_center_world(
             detection=selection.detection,
@@ -551,6 +573,7 @@ def estimate_box_world_from_images(
             max_depth_m=max_depth_m,
             camera_ray_convention=camera_ray_convention,
         )
+        size_measurement = None
     else:
         raise RuntimeError(f"Unsupported estimate_mode={mode!r}")
 
@@ -584,6 +607,7 @@ def estimate_box_world_from_images(
         abs_delta_xyz_m=abs_delta,
         error_norm_m=error_norm,
         camera_world_calibration=calibration,
+        surface_slice_size_measurement=size_measurement,
         camera_ray_convention=str(camera_ray_convention),
         depth_window_px=int(depth_window_px),
         min_depth_m=float(min_depth_m),
@@ -882,6 +906,11 @@ def bbox_estimate_to_dict(estimate: BboxCenterEstimate) -> dict[str, object]:
 def box_coordinate_result_to_dict(result: BoxCoordinateResult) -> dict[str, object]:
     estimate = result.estimate
     surface_estimate = surface_slice_to_dict(estimate) if isinstance(estimate, SurfaceSliceEstimate) else None
+    surface_size = (
+        surface_slice_size_to_dict(result.surface_slice_size_measurement)
+        if result.surface_slice_size_measurement is not None
+        else None
+    )
     bbox_estimate = bbox_estimate_to_dict(estimate) if isinstance(estimate, BboxCenterEstimate) else None
     calibration = result.camera_world_calibration
     return {
@@ -896,6 +925,7 @@ def box_coordinate_result_to_dict(result: BoxCoordinateResult) -> dict[str, obje
         "estimate_mode": result.estimate_mode,
         "bbox_center_estimate": bbox_estimate,
         "surface_slice_estimate": surface_estimate,
+        "surface_slice_size_measurement": surface_size,
         "predicted_object_camera_xyz_m": array_to_list(result.predicted_object_camera_xyz_m),
         "predicted_object_world_xyz_m": array_to_list(result.predicted_object_world_xyz_m),
         "predicted_object_world_xyz_m_calibrated": (
@@ -962,21 +992,37 @@ def save_debug_overlay(
     detections: Sequence[SegmentationDetection],
     result: BoxCoordinateResult | None,
     output: str | Path,
+    overlay_mode: str = "all",
 ) -> Path:
     output_path = Path(output).expanduser()
     output_path.parent.mkdir(parents=True, exist_ok=True)
     canvas = np.asarray(image_rgb).copy()[:, :, :3]
     overlay = canvas.copy()
+    mode = str(overlay_mode or "all").strip().lower()
+    selected_detection = result.selection.detection if result is not None else None
+    if mode == "all":
+        overlay_detections = list(detections)
+    elif mode == "selected":
+        overlay_detections = [selected_detection] if selected_detection is not None else []
+    elif mode in {"highest-confidence", "highest_confidence", "max-confidence", "max_confidence"}:
+        overlay_detections = (
+            [max(detections, key=lambda item: float(item.confidence))]
+            if detections
+            else []
+        )
+    else:
+        raise ValueError(
+            "overlay_mode must be one of: all, selected, highest-confidence"
+        )
 
-    for detection in detections:
+    for detection in overlay_detections:
         if detection.mask is None:
             continue
         mask = np.asarray(detection.mask) > 0
         overlay[mask] = np.array((255, 90, 90), dtype=np.uint8)
     canvas = cv2.addWeighted(overlay, 0.30, canvas, 0.70, 0.0)
 
-    selected_detection = result.selection.detection if result is not None else None
-    for detection in detections:
+    for detection in overlay_detections:
         selected = detection is selected_detection
         color = (255, 80, 80) if selected else (160, 160, 160)
         thickness = 2 if selected else 1
@@ -998,7 +1044,7 @@ def save_debug_overlay(
             cv2.LINE_AA,
         )
 
-    if result is not None:
+    if result is not None and selected_detection in overlay_detections:
         if isinstance(result.estimate, SurfaceSliceEstimate):
             marker_uv = result.estimate.pick_image_uv
         else:

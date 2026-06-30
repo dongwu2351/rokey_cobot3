@@ -13,6 +13,7 @@ __all__ = [
     "NamedFramePose",
     "SegmentationDetection",
     "SurfaceSliceEstimate",
+    "SurfaceSliceSizeMeasurement",
     "VisionFrameClient",
     "VisionSnapshotClient",
     "VisionSnapshotResult",
@@ -29,10 +30,12 @@ __all__ = [
     "estimate_box_world_from_current_camera",
     "estimate_box_world_from_images",
     "estimate_surface_slice_world",
+    "measure_surface_slice_size_world",
     "pixel_to_world_on_z_plane",
     "format_box_debug_report",
     "print_box_debug_report",
     "save_segmentation_overlay",
+    "surface_slice_size_to_dict",
     "surface_slice_to_dict",
 ]
 
@@ -79,6 +82,21 @@ def __getattr__(name: str):
         globals()["SurfaceSliceEstimate"] = SurfaceSliceEstimate
         globals()["estimate_surface_slice_world"] = estimate_surface_slice_world
         globals()["surface_slice_to_dict"] = surface_slice_to_dict
+        return globals()[name]
+    if name in {
+        "SurfaceSliceSizeMeasurement",
+        "measure_surface_slice_size_world",
+        "surface_slice_size_to_dict",
+    }:
+        from .surface_slice_size import (
+            SurfaceSliceSizeMeasurement,
+            measure_surface_slice_size_world,
+            surface_slice_size_to_dict,
+        )
+
+        globals()["SurfaceSliceSizeMeasurement"] = SurfaceSliceSizeMeasurement
+        globals()["measure_surface_slice_size_world"] = measure_surface_slice_size_world
+        globals()["surface_slice_size_to_dict"] = surface_slice_size_to_dict
         return globals()[name]
     if name in {
         "box_debug_report_to_dict",
