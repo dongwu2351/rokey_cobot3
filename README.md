@@ -1,3 +1,7 @@
+> **팀 프로젝트입니다.** 원본 저장소: https://github.com/jinwoo777/rokey_cobot3
+>
+
+
 # rokey_cobot3
 
 
